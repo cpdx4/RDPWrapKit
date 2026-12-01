@@ -347,6 +347,9 @@ namespace RdpWrapKit
 
         // ---- Password protection under the target user's own DPAPI key ---------
         // Invoked as:  RdpWrapKitHelper.exe --protect-for <user> <inPath> <outPath>
+        //         or:  RdpWrapKitHelper.exe --protect-machine <inPath> <outPath>
+        //              (the last two args are accepted for signature symmetry;
+        //               the user name is ignored in machine scope)
         //
         // The plain --protect verb runs inside the elevated installer's process
         // token. When Setup was started with "Run as different user" (the UAC
@@ -364,7 +367,7 @@ namespace RdpWrapKit
         // shortcut will be used.
         // Exit codes: 0 = written, 2 = input missing, 6 = logon failed,
         //             7 = DPAPI failure under impersonation, 5 = other error.
-        private static int RunProtectSecretForUser(string userName, string inPath, string outPath)
+        private static int RunProtectSecretForUser(string userName, string inPath, string outPath, bool protectForMachine)
         {
             if (string.IsNullOrEmpty(userName))
             {
@@ -384,15 +387,64 @@ namespace RdpWrapKit
 
             // The plaintext password is staged in a file by the installer (never
             // on a command line), exactly like the plain --protect verb.
+            //
+            // FIELD LESSON (log 20261123-004558): the staging file lives in the
+            // installer's temp folder, whose ACL grants only the elevated admin.
+            // Reading it - or writing the hex output - while impersonating the
+            // TARGET user failed with "Access to the path ... is denied"
+            // (exit 7), and the installer's legacy fallback then produced a blob
+            // bound to the wrong master key again. So: read the plaintext and
+            // write the hex blob with the ORIGINAL (elevated) token; only the
+            // ProtectedData.Protect call itself runs under impersonation, which
+            // is the only part that must execute as the target user.
             string password;
+            string plaintext;
             try
             {
-                password = File.ReadAllText(inPath);
+                plaintext = File.ReadAllText(inPath);
+                password = plaintext;
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: could not read the staging file: " + ex.Message);
                 return 2;
+            }
+
+            // ---- Machine-scope fast path (--protect-machine) -------------------
+            // FIELD LESSON (log 20261129-134741): --protect-for binds the blob to
+            // the TARGET user's master key. That is correct when the SAME user
+            // double-clicks the shortcut, but this user's launcher is a DIFFERENT
+            // non-admin account ("Main") from the account the shortcut logs in
+            // AS ("MacroAlt"). mstsc decrypts the blob in the LAUNCHER's
+            // context, so a MacroAlt-bound blob is undecryptable for Main - the
+            // saved credential silently fails and mstsc prompts or errors.
+            // Machine-scope DPAPI (DataProtectionScope.LocalMachine) makes the
+            // blob decryptable by ANY account on THIS machine, which is exactly
+            // the trust model of an .rdp file sitting on a shared desktop: the
+            // machine is the boundary, not the user. It also survives the
+            // launcher/target mismatch that produced this report.
+            if (protectForMachine)
+            {
+                try
+                {
+                    byte[] plainBytes = Encoding.Unicode.GetBytes(File.ReadAllText(inPath));
+                    byte[] protectedBytes = ProtectedData.Protect(
+                        plainBytes, null, DataProtectionScope.LocalMachine);
+                    StringBuilder hexM = new StringBuilder(protectedBytes.Length * 2);
+                    for (int i = 0; i < protectedBytes.Length; i++)
+                        hexM.Append(protectedBytes[i].ToString("X2"));
+                    File.WriteAllText(outPath, hexM.ToString());
+                    Console.WriteLine("DIAG|PROTECT_MACHINE|SCOPE=LocalMachine");
+                    Console.WriteLine("ENCRYPT|RESULT=OK|SCOPE=MACHINE|BYTES=" + protectedBytes.Length);
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine(PROGRAM_NAME + ": machine-scope protection failed: " + ex.Message);
+                    Console.WriteLine("DIAG|DPAPI_MACHINE_FAILED|EXCEPTION=" + ex.GetType().Name +
+                        "|HRESULT=0x" + ex.HResult.ToString("X8"));
+                    return 7;
+                }
             }
 
             IntPtr token = IntPtr.Zero;
@@ -401,40 +453,38 @@ namespace RdpWrapKit
                 // LOGON32_LOGON_INTERACTIVE matches the session type the target
                 // user will use when launching the shortcut, so the profile and
                 // master-key material mstsc relies on are the same ones.
+                Console.WriteLine("DIAG|PROTECT_FOR|USER=" + userName + "|LOGON_TYPE=INTERACTIVE");
                 if (!LogonUser(userName, null, password, LOGON32_LOGON_INTERACTIVE,
                         LOGON32_PROVIDER_DEFAULT, out token))
                 {
                     int logonErr = Marshal.GetLastWin32Error();
+                    // 1326 = bad credentials, 1327 = account restriction (blank
+                    // password / logon-hours / workstation restriction),
+                    // 1330 = password expired, 1331 = account disabled.
                     Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: could not log on as '" +
                         userName + "' (Win32 error " + logonErr + ")");
+                    Console.WriteLine("DIAG|LOGON_FAILED|WIN32=" + logonErr);
                     return 6;
                 }
+                Console.WriteLine("DIAG|LOGON_OK|IMPERSONATING=" + userName);
 
+                byte[] protectedBytes;
                 WindowsImpersonationContext impersonated = null;
                 try
                 {
                     WindowsIdentity identity = new WindowsIdentity(token);
                     impersonated = identity.Impersonate();
 
-                    string plaintext = File.ReadAllText(inPath);
                     byte[] plainBytes = Encoding.Unicode.GetBytes(plaintext);
-                    byte[] protectedBytes = ProtectedData.Protect(
+                    protectedBytes = ProtectedData.Protect(
                         plainBytes, null, DataProtectionScope.CurrentUser);
-
-                    StringBuilder hex = new StringBuilder(protectedBytes.Length * 2);
-                    for (int i = 0; i < protectedBytes.Length; i++)
-                    {
-                        hex.Append(protectedBytes[i].ToString("X2"));
-                    }
-
-                    File.WriteAllText(outPath, hex.ToString());
-                    Console.WriteLine("ENCRYPT|RESULT=OK|USER=" + userName + "|BYTES=" + protectedBytes.Length);
-                    return 0;
                 }
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine(PROGRAM_NAME + ": DPAPI protection under '" +
                         userName + "' failed: " + ex.Message);
+                    Console.WriteLine("DIAG|DPAPI_FAILED|EXCEPTION=" + ex.GetType().Name +
+                        "|HRESULT=0x" + ex.HResult.ToString("X8"));
                     return 7;
                 }
                 finally
@@ -442,6 +492,17 @@ namespace RdpWrapKit
                     if (impersonated != null)
                         impersonated.Undo();
                 }
+
+                // Back on the original (elevated) token: the output folder is
+                // writable here, unlike under the impersonated identity.
+                StringBuilder hex = new StringBuilder(protectedBytes.Length * 2);
+                for (int i = 0; i < protectedBytes.Length; i++)
+                {
+                    hex.Append(protectedBytes[i].ToString("X2"));
+                }
+                File.WriteAllText(outPath, hex.ToString());
+                Console.WriteLine("ENCRYPT|RESULT=OK|USER=" + userName + "|BYTES=" + protectedBytes.Length);
+                return 0;
             }
             catch (Exception ex)
             {
@@ -479,43 +540,85 @@ namespace RdpWrapKit
                 return 1;
             }
 
+            // DIAGNOSTIC: the resolved SID in SDDL form plus its raw bytes, so a
+            // field log can prove which account the LSA call targeted.
+            Console.WriteLine("DIAG|SID=" + new SecurityIdentifier(sid, 0).Value +
+                "|BYTES=" + BitConverter.ToString(sid).Replace("-", ""));
+
             IntPtr policyHandle = IntPtr.Zero;
             IntPtr sidPtr = IntPtr.Zero;
-            GCHandle rightsHandle = GCHandle.Alloc(BuildRightArray(RIGHT_REMOTE_INTERACTIVE, null),
-                GCHandleType.Pinned);
-            GCHandle denyHandle = GCHandle.Alloc(BuildRightArray(RIGHT_DENY_REMOTE_INTERACTIVE, null),
-                GCHandleType.Pinned);
+            IntPtr rightsArrayPtr = IntPtr.Zero;
+            IntPtr rightsDataPtr = IntPtr.Zero;
+            IntPtr denyArrayPtr = IntPtr.Zero;
+            IntPtr denyDataPtr = IntPtr.Zero;
             try
             {
                 LSA_OBJECT_ATTRIBUTES attrs = new LSA_OBJECT_ATTRIBUTES();
                 attrs.Length = (uint)Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES));
-                int status = LsaOpenPolicy(IntPtr.Zero, ref attrs, LSAD_ACCESS_EXECUTE, out policyHandle);
+                // POLICY_VIEW_LOCAL_INFORMATION | POLICY_LOOKUP_NAMES |
+                // POLICY_CREATE_ACCOUNT | POLICY_SET_VALUE - the documented mask
+                // for reading and writing account rights. (The earlier 0x200 was
+                // POLICY_SERVER_ADMIN, which the LSA rejects for this use with
+                // Access Denied on non-DC systems.)
+                const uint POLICY_VIEW_LOCAL_INFORMATION = 0x00000001;
+                const uint POLICY_LOOKUP_NAMES = 0x00000800;
+                const uint POLICY_CREATE_ACCOUNT = 0x00000004;
+                const uint POLICY_SET_VALUE = 0x00000010;
+                uint accessMask = POLICY_VIEW_LOCAL_INFORMATION | POLICY_LOOKUP_NAMES |
+                    POLICY_CREATE_ACCOUNT | POLICY_SET_VALUE;
+                Console.WriteLine("DIAG|LSA_OPENPOLICY|ACCESS_MASK=0x" + accessMask.ToString("X8"));
+                int status = LsaOpenPolicy(IntPtr.Zero, ref attrs, accessMask, out policyHandle);
                 if (status != 0)
                 {
-                    Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: LsaOpenPolicy failed (Win32 error " +
-                        LsaNtStatusToWinError(status) + ")");
+                    Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: LsaOpenPolicy failed (NTSTATUS=0x" +
+                        status.ToString("X8") + ", Win32 error " + LsaNtStatusToWinError(status) + ")");
                     return 1;
                 }
 
                 sidPtr = Marshal.AllocHGlobal(sid.Length);
                 Marshal.Copy(sid, 0, sidPtr, sid.Length);
 
-                // 1. Remove the explicit Deny right when present. A Deny beats
-                //    every Allow, so this must happen even when the Allow add
-                //    below succeeds.
+                // FIELD LESSON (log 20261123-005606): the previous version packed
+                // the LSA_UNICODE_STRING array and its character data into ONE
+                // managed byte[] and stored RELATIVE offsets in the Buffer
+                // fields. LSA dereferences Buffer as an ABSOLUTE pointer, so a
+                // small offset like 16 was read as a near-NULL address and both
+                // LsaRemoveAccountRights and LsaAddAccountRights failed with
+                // ERROR_INVALID_PARAMETER (87). The strings now live in their
+                // own unmanaged allocations and the Buffer fields hold real
+                // pointers (BuildRightArrayUnmanaged below).
+                BuildRightArrayUnmanaged(RIGHT_REMOTE_INTERACTIVE,
+                    out rightsArrayPtr, out rightsDataPtr);
+                BuildRightArrayUnmanaged(RIGHT_DENY_REMOTE_INTERACTIVE,
+                    out denyArrayPtr, out denyDataPtr);
+                Console.WriteLine("DIAG|LSA_STRUCTS|rightsArray=0x" + rightsArrayPtr.ToInt64().ToString("X") +
+                    "|rightsData=0x" + rightsDataPtr.ToInt64().ToString("X") +
+                    "|denyArray=0x" + denyArrayPtr.ToInt64().ToString("X") +
+                    "|denyData=0x" + denyDataPtr.ToInt64().ToString("X"));
+
+                // DIAGNOSTIC: enumerate the rights the account holds BEFORE any
+                // change, so the log shows whether a Deny was actually present
+                // and whether the Allow was already there.
+                DumpAccountRights(policyHandle, sidPtr, "BEFORE");
+
+                // 1. Remove the explicit Deny right from the ACCOUNT when
+                //    present. A Deny beats every Allow, so this must happen even
+                //    when the Allow add below succeeds.
                 int removeStatus = LsaRemoveAccountRights(policyHandle, sidPtr, false,
-                    denyHandle.AddrOfPinnedObject(), 1);
+                    denyArrayPtr, 1);
+                Console.WriteLine("DIAG|LSA_REMOVE|NTSTATUS=0x" + removeStatus.ToString("X8") +
+                    "|WIN32=" + LsaNtStatusToWinError(removeStatus));
                 if (removeStatus == 0)
                 {
                     Console.WriteLine("RDP_RIGHT|DENY_REMOVED|USER=" + userName);
                 }
                 else
                 {
-                    // STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034) simply means the
-                    // Deny right was never set - that is the normal case.
+                    // STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034 -> Win32 1317)
+                    // simply means the Deny right was never set - the normal case.
                     int removeWin = LsaNtStatusToWinError(removeStatus);
                     if (removeWin != 1168 && removeWin != 2 && removeWin != 1317)
-                        Console.Error.WriteLine(PROGRAM_NAME + ": WARN: removing the Deny right failed (Win32 error " +
+                        Console.Error.WriteLine(PROGRAM_NAME + ": WARN: removing the account Deny right failed (Win32 error " +
                             removeWin + "); continuing with the grant");
                 }
 
@@ -523,15 +626,66 @@ namespace RdpWrapKit
                 //    re-granting an existing right is a no-op, so this is safe on
                 //    systems where the right was already present.
                 int addStatus = LsaAddAccountRights(policyHandle, sidPtr,
-                    rightsHandle.AddrOfPinnedObject(), 1);
+                    rightsArrayPtr, 1);
+                Console.WriteLine("DIAG|LSA_ADD|NTSTATUS=0x" + addStatus.ToString("X8") +
+                    "|WIN32=" + LsaNtStatusToWinError(addStatus));
                 if (addStatus != 0)
                 {
-                    Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: LsaAddAccountRights failed (Win32 error " +
-                        LsaNtStatusToWinError(addStatus) + ")");
+                    Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: LsaAddAccountRights failed (NTSTATUS=0x" +
+                        addStatus.ToString("X8") + ", Win32 error " + LsaNtStatusToWinError(addStatus) + ")");
+                    // Dump the post-failure state so the log shows exactly what
+                    // the LSA still holds for this account.
+                    DumpAccountRights(policyHandle, sidPtr, "AFTER_FAILURE");
                     return 1;
                 }
 
-                Console.WriteLine("RDP_RIGHT|GRANTED|USER=" + userName);
+                // 3. Insurance: a Deny right can also sit on WELL-KNOWN GROUPS
+                //    whose membership includes every account - Everyone
+                //    (S-1-1-0), Authenticated Users (S-1-5-11), Interactive
+                //    (S-1-5-4) and Users (S-1-5-32-545). Any of those denies
+                //    macro1 too. Well-known SIDs are locale-proof (unlike the
+                //    localized names), so LookupSidBytes("Everyone") etc. is
+                //    replaced by direct SID construction. Failure is non-fatal:
+                //    most of these entries do not exist.
+                uint[][] denyGroupSids = new uint[][]
+                {
+                    new uint[] { 1, 1, 0 },        // Everyone            S-1-1-0
+                    new uint[] { 1, 5, 11 },       // Authenticated Users S-1-5-11
+                    new uint[] { 1, 5, 4 },        // Interactive         S-1-5-4
+                    new uint[] { 1, 5, 32, 545 },  // BUILTIN\Users       S-1-5-32-545
+                };
+                foreach (uint[] parts in denyGroupSids)
+                {
+                    byte[] groupSid = BuildWellKnownSidBytes(parts);
+                    if (groupSid == null)
+                        continue;
+                    IntPtr groupPtr = IntPtr.Zero;
+                    try
+                    {
+                        groupPtr = Marshal.AllocHGlobal(groupSid.Length);
+                        Marshal.Copy(groupSid, 0, groupPtr, groupSid.Length);
+                        int groupStatus = LsaRemoveAccountRights(policyHandle, groupPtr, false,
+                            denyArrayPtr, 1);
+                        Console.WriteLine("DIAG|LSA_REMOVE_DENYGROUP|NTSTATUS=0x" + groupStatus.ToString("X8") +
+                            "|WIN32=" + LsaNtStatusToWinError(groupStatus));
+                        if (groupStatus == 0)
+                            Console.WriteLine("RDP_RIGHT|DENYGROUP_CLEANED");
+                    }
+                    finally
+                    {
+                        if (groupPtr != IntPtr.Zero) Marshal.FreeHGlobal(groupPtr);
+                    }
+                }
+
+                // DIAGNOSTIC + VERIFICATION: enumerate again so the log proves
+                // the Allow right actually landed (and any Deny is gone). The
+                // dump also reports whether SeRemoteInteractiveLogonRight is
+                // present, which turns the GRANTED line into a verified claim.
+                bool verified = DumpAccountRights(policyHandle, sidPtr, "AFTER");
+
+                Console.WriteLine(verified
+                    ? "RDP_RIGHT|GRANTED|VERIFIED|USER=" + userName
+                    : "RDP_RIGHT|GRANTED|UNVERIFIED|USER=" + userName);
                 return 0;
             }
             catch (Exception ex)
@@ -541,40 +695,125 @@ namespace RdpWrapKit
             }
             finally
             {
-                if (rightsHandle.IsAllocated) rightsHandle.Free();
-                if (denyHandle.IsAllocated) denyHandle.Free();
+                if (denyDataPtr != IntPtr.Zero) Marshal.FreeHGlobal(denyDataPtr);
+                if (denyArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(denyArrayPtr);
+                if (rightsDataPtr != IntPtr.Zero) Marshal.FreeHGlobal(rightsDataPtr);
+                if (rightsArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(rightsArrayPtr);
                 if (sidPtr != IntPtr.Zero) Marshal.FreeHGlobal(sidPtr);
                 if (policyHandle != IntPtr.Zero) LsaClose(policyHandle);
             }
         }
 
-        // Builds an unmanaged LSA_UNICODE_STRING[] holding the given rights
-        // strings. The returned buffer stays pinned by the caller for the
-        // duration of the LSA call.
-        private static byte[] BuildRightArray(params string[] rights)
+        // DIAGNOSTIC: write the account's current LSA rights to stdout, one
+        // DIAG|RIGHTS_<stage>|RIGHT=<name> line per right, and return True when
+        // the SeRemoteInteractiveLogonRight is among them.
+        //
+        // FIELD LESSON (log 20261123-010400): LsaEnumerateAccountRights returns
+        // an array of LSA_UNICODE_STRING STRUCTURES BY VALUE - not an array of
+        // pointers. The first version read each slot as a pointer and
+        // dereferenced it, which crashed with AccessViolationException AFTER the
+        // grant had already succeeded (LSA_ADD NTSTATUS=0x00000000 in the log),
+        // making the whole verb look failed. The array is now walked with the
+        // correct struct stride, and the entire body is wrapped so no diagnostic
+        // can ever crash the verb again.
+        private static bool DumpAccountRights(IntPtr policyHandle, IntPtr sidPtr, string stage)
         {
-            // LSA_UNICODE_STRING is 8 bytes (ushort, ushort, pointer - aligned
-            // to 8 on x64); the buffers are appended after the array.
-            int stringBytes = 0;
-            for (int i = 0; i < rights.Length; i++)
-                stringBytes += (rights[i].Length + 1) * 2;
-
-            int structSize = Marshal.SizeOf(typeof(LSA_UNICODE_STRING));
-            byte[] buffer = new byte[structSize * rights.Length + stringBytes];
-
-            int structOffset = 0;
-            int dataOffset = structSize * rights.Length;
-            for (int i = 0; i < rights.Length; i++)
+            bool hasRemoteInteractive = false;
+            IntPtr rightsPtr = IntPtr.Zero;
+            try
             {
-                byte[] text = Encoding.Unicode.GetBytes(rights[i] + "\0");
-                BitConverter.GetBytes((ushort)(text.Length)).CopyTo(buffer, structOffset);
-                BitConverter.GetBytes((ushort)(text.Length)).CopyTo(buffer, structOffset + 2);
-                BitConverter.GetBytes(dataOffset).CopyTo(buffer, structOffset + 4);
-                text.CopyTo(buffer, dataOffset);
-                structOffset += structSize;
-                dataOffset += text.Length;
+                uint count;
+                int enumStatus = LsaEnumerateAccountRights(policyHandle, sidPtr,
+                    out rightsPtr, out count);
+                if (enumStatus != 0)
+                {
+                    // 0xC0000034 (Win32 1317) = the account holds NO rights yet.
+                    int win = LsaNtStatusToWinError(enumStatus);
+                    if (win == 1317 || win == 2)
+                        Console.WriteLine("DIAG|RIGHTS_" + stage + "|NONE");
+                    else
+                        Console.WriteLine("DIAG|RIGHTS_" + stage + "|ENUM_FAILED=" + win +
+                            "|NTSTATUS=0x" + enumStatus.ToString("X8"));
+                    return false;
+                }
+
+                int structSize = Marshal.SizeOf(typeof(LSA_UNICODE_STRING));
+                for (uint i = 0; i < count; i++)
+                {
+                    // Slot i is the STRUCT ITSELF at offset i*structSize.
+                    IntPtr entry = new IntPtr(rightsPtr.ToInt64() + (long)(i * (uint)structSize));
+                    short length = Marshal.ReadInt16(entry, 0);
+                    IntPtr buffer = IntPtr.Size == 8
+                        ? new IntPtr(Marshal.ReadInt64(entry, 8))
+                        : new IntPtr(Marshal.ReadInt32(entry, 8));
+                    if (length <= 0 || buffer == IntPtr.Zero)
+                        continue;
+                    byte[] text = new byte[length];
+                    Marshal.Copy(buffer, text, 0, length);
+                    string right = Encoding.Unicode.GetString(text);
+                    Console.WriteLine("DIAG|RIGHTS_" + stage + "|RIGHT=" + right);
+                    if (string.Equals(right, RIGHT_REMOTE_INTERACTIVE, StringComparison.OrdinalIgnoreCase))
+                        hasRemoteInteractive = true;
+                }
             }
-            return buffer;
+            catch (Exception ex)
+            {
+                // Diagnostics must never take the verb down.
+                Console.WriteLine("DIAG|RIGHTS_" + stage + "|DUMP_FAILED=" + ex.GetType().Name);
+            }
+            finally
+            {
+                try { LsaFreeMemory(rightsPtr); } catch { }
+            }
+            return hasRemoteInteractive;
+        }
+
+        // Builds the raw byte form of a well-known SID from its sub-authorities:
+        // parts[0]=revision, parts[1]=identifier-authority, parts[2..]=
+        // sub-authorities (little-endian DWORDs). Locale-proof replacement for
+        // LookupSidBytes("Everyone"), whose name lookup fails on non-English
+        // systems.
+        private static byte[] BuildWellKnownSidBytes(uint[] parts)
+        {
+            try
+            {
+                int subCount = parts.Length - 2;
+                byte[] sid = new byte[8 + subCount * 4];
+                sid[0] = (byte)parts[0];                       // Revision (1)
+                sid[1] = (byte)parts[1];                       // Identifier authority (fits in one byte for 5/1)
+                for (int i = 0; i < subCount; i++)
+                {
+                    byte[] sub = BitConverter.GetBytes(parts[2 + i]);
+                    Array.Copy(sub, 0, sid, 8 + i * 4, 4);
+                }
+                return sid;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        // Allocates an unmanaged LSA_UNICODE_STRING[1] whose Buffer field holds
+        // an ABSOLUTE pointer to an unmanaged copy of the right name. Both
+        // allocations must be freed by the caller (the data block is
+        // independent of the array block).
+        private static void BuildRightArrayUnmanaged(string right, out IntPtr arrayPtr, out IntPtr dataPtr)
+        {
+            byte[] text = Encoding.Unicode.GetBytes(right + "\0");
+            dataPtr = Marshal.AllocHGlobal(text.Length);
+            Marshal.Copy(text, 0, dataPtr, text.Length);
+
+            // LSA_UNICODE_STRING: Length (ushort), MaximumLength (ushort),
+            // Buffer (pointer). SizeOf accounts for x64 alignment (16 bytes).
+            int structSize = Marshal.SizeOf(typeof(LSA_UNICODE_STRING));
+            arrayPtr = Marshal.AllocHGlobal(structSize);
+            Marshal.WriteInt16(arrayPtr, 0, (short)(text.Length - 2));        // Length: bytes minus the NUL
+            Marshal.WriteInt16(arrayPtr, 2, (short)(text.Length));            // MaximumLength: bytes incl. NUL
+            if (IntPtr.Size == 8)
+                Marshal.WriteInt64(arrayPtr, 8, dataPtr.ToInt64());           // Buffer (x64)
+            else
+                Marshal.WriteInt32(arrayPtr, 8, dataPtr.ToInt32());           // Buffer (x86)
         }
 
         // ---- Publisher verification (--verify) ------------------------------
@@ -816,7 +1055,9 @@ namespace RdpWrapKit
         // "The connection was denied because the user account is not authorized
         // for remote login." (ERROR_LOGON_NOT_GRANTED, 1327) even though the
         // account is in Administrators and its password validates.
-        private const uint LSAD_ACCESS_EXECUTE = 0x00000200;   // POLICY_EXECUTE
+        // NOTE: the old LSAD_ACCESS_EXECUTE = 0x200 constant is gone - 0x200 is
+        // POLICY_SERVER_ADMIN, not POLICY_EXECUTE, and RunGrantRdpRight now
+        // builds its correct access mask inline.
 
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int LsaOpenPolicy(IntPtr systemName, ref LSA_OBJECT_ATTRIBUTES attrs,
@@ -829,6 +1070,15 @@ namespace RdpWrapKit
         [DllImport("advapi32.dll", SetLastError = true)]
         private static extern int LsaRemoveAccountRights(IntPtr policyHandle, IntPtr accountSid,
             bool allRights, IntPtr userRights, uint countOfRights);
+
+        // Diagnostics: list the rights an account currently holds, so a failed
+        // grant can be compared against the pre-existing state in the field log.
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern int LsaEnumerateAccountRights(IntPtr policyHandle, IntPtr accountSid,
+            out IntPtr userRights, out uint countOfRights);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern int LsaFreeMemory(IntPtr buffer);
 
         [DllImport("advapi32.dll", SetLastError = true)]
         private static extern int LsaClose(IntPtr objectHandle);
@@ -1134,6 +1384,8 @@ namespace RdpWrapKit
             writer.WriteLine("      --encrypt-password is accepted as the legacy alias.");
             writer.WriteLine("  " + PROGRAM_NAME + ".exe --protect-for <user> <plain-file> <out-file>");
             writer.WriteLine("      DPAPI-protect under <user>'s own master key (logon + impersonation).");
+            writer.WriteLine("  " + PROGRAM_NAME + ".exe --protect-machine <ignored> <plain-file> <out-file>");
+            writer.WriteLine("      DPAPI-protect with machine scope: any local account can decrypt.");
             writer.WriteLine("  " + PROGRAM_NAME + ".exe --grant-rdp-right <user>");
             writer.WriteLine("      Grant SeRemoteInteractiveLogonRight / clear the Deny twin for <user>.");
             writer.WriteLine("  " + PROGRAM_NAME + ".exe --help");
@@ -1168,13 +1420,15 @@ namespace RdpWrapKit
                     return RunProtectSecret(plainPath, encPath);
                 }
 
-                if (args.Length >= 1 && IsVerb(args[0], "--protect-for"))
+                if (args.Length >= 1 && IsVerb(args[0], "--protect-for", "--protect-machine"))
                 {
                     // --protect-for <user> <in> <out>
+                    // --protect-machine <ignored> <in> <out>
+                    bool machineScope = string.Equals(args[0], "--protect-machine", StringComparison.OrdinalIgnoreCase);
                     string targetUser = args.Length >= 2 ? args[1].Trim('"') : "";
                     string plainPath2 = args.Length >= 3 ? args[2].Trim('"') : "";
                     string encPath2 = args.Length >= 4 ? args[3].Trim('"') : "";
-                    return RunProtectSecretForUser(targetUser, plainPath2, encPath2);
+                    return RunProtectSecretForUser(targetUser, plainPath2, encPath2, machineScope);
                 }
 
                 if (args.Length >= 1 && IsVerb(args[0], "--grant-rdp-right"))

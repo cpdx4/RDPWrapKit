@@ -6003,15 +6003,48 @@ procedure PreTrustRDPCertCurrentUser;
 var
   Changed: Boolean;
   OpTick: Cardinal;
+  LauncherName: string;
+  LauncherSid: string;
 begin
   LogEntry('PreTrustRDPCertCurrentUser');
   OpTick := GetTickCount;
-  RegSetDWordIfChanged(HKCU, 'Software\Microsoft\Terminal Server Client\LocalDevices',
-    RDP_LOOPBACK_IP, 76, 'user-consent-suppression', Changed);
-  if Changed then
-    LogInfo('PreTrustRDPCertCurrentUser: LocalDevices entry written for ' + RDP_LOOPBACK_IP)
+
+  // FIELD LESSON (log 20261129-134741): HKCU under an elevated installer is
+  // the ELEVATED ADMIN's hive, but the person who double-clicks the shortcut
+  // is the LAUNCHER (a non-admin "Main" in that log, elevated via "Run as
+  // different user"). The consent-suppression entry must live in the
+  // LAUNCHER's hive or mstsc shows the certificate prompt every launch.
+  // The interactive user's SID is resolved through ProfileList (the same
+  // mechanism GetInteractiveDesktop uses) and the value is written to
+  // HKU\<SID>\...\LocalDevices directly.
+  LauncherName := GetInteractiveUserName;
+  LauncherSid := '';
+  if LauncherName <> '' then
+    LauncherSid := FindSidForUserName(LauncherName);
+
+  if LauncherSid <> '' then
+  begin
+    RegSetDWordIfChanged(HKU, LauncherSid + '\Software\Microsoft\Terminal Server Client\LocalDevices',
+      RDP_LOOPBACK_IP, 76, 'user-consent-suppression', Changed);
+    if Changed then
+      LogInfo('PreTrustRDPCertCurrentUser: LocalDevices entry written for ' + RDP_LOOPBACK_IP +
+        ' in the LAUNCHER hive (' + LauncherName + ', SID ' + LauncherSid + ')')
+    else
+      LogDebug('PreTrustRDPCertCurrentUser: LocalDevices entry already present in the launcher hive (' + LauncherName + ')');
+  end
   else
-    LogDebug('PreTrustRDPCertCurrentUser: LocalDevices entry already present and unchanged');
+  begin
+    // Fallback: the elevated process's own HKCU (better than nothing when the
+    // launcher could not be resolved - e.g. services contexts).
+    RegSetDWordIfChanged(HKCU, 'Software\Microsoft\Terminal Server Client\LocalDevices',
+      RDP_LOOPBACK_IP, 76, 'user-consent-suppression', Changed);
+    if Changed then
+      LogInfo('PreTrustRDPCertCurrentUser: LocalDevices entry written for ' + RDP_LOOPBACK_IP +
+        ' in HKCU (launcher could not be resolved; interactive user=' + LauncherName + ')')
+    else
+      LogDebug('PreTrustRDPCertCurrentUser: LocalDevices entry already present in HKCU');
+  end;
+
   LogInfo('PreTrustRDPCertCurrentUser completed [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
   LogExit('PreTrustRDPCertCurrentUser');
 end;
@@ -8428,22 +8461,35 @@ begin
   else
   begin
     try
-      // --protect-for impersonates the TARGET account before calling DPAPI, so
-      // the "password 51:b:" blob is bound to the target user's master key.
-      // The plain --protect verb binds the blob to whoever runs the installer
-      // (an elevated ADMINISTRATOR when Setup was launched with "Run as
-      // different user"), and the interactive user who double-clicks the
-      // shortcut then cannot decrypt it - mstsc falls back to a credentials
-      // prompt or fails the logon. The password was validated for this exact
-      // account immediately before (ValidateLocalCredential), so the LogonUser
-      // inside the helper succeeds in the normal path.
-      ProtectArgs := '--protect-for "' + UserName + '" "' + PlainPath + '" "' + EncPath + '"';
+      // Blob scope selection (FIELD LESSON log 20261129-134741):
+      // mstsc decrypts the embedded "password 51:b:" blob in the context of
+      // whoever LAUNCHES the shortcut - not the account the shortcut logs in
+      // as. Three cases:
+      //   1. Launcher == target account  -> --protect-for works.
+      //   2. Launcher == elevated admin, target == created user, same person
+      //      uses both -> --protect-for works only when the launcher's
+      //      interactive token matches the target; with "Run as different
+      //      user" it does NOT.
+      //   3. Launcher is a DIFFERENT non-admin account (carl's case: launcher
+      //      "Main", shortcut logs in as "MacroAlt") -> NO per-user scope
+      //      works; only machine scope is decryptable by both.
+      // --protect-machine (DataProtectionScope.LocalMachine) makes the blob
+      // decryptable by any account on this machine - the correct trust model
+      // for an .rdp file on a shared desktop. It is tried FIRST; --protect-for
+      // remains as the fallback for helper builds that predate the verb.
+      ProtectArgs := '--protect-machine "' + UserName + '" "' + PlainPath + '" "' + EncPath + '"';
       ResultCode := RunCmdCapture('"' + ExePath + '" ' + ProtectArgs, 'protect_' + UserName);
       if ResultCode <> 0 then
       begin
-        // Fallback for older helper builds without --protect-for: the legacy
-        // blob still works whenever Setup runs under the SAME account that
-        // will use the shortcut (the common single-admin case).
+        LogWarn('EncryptPasswordToFile: --protect-machine failed (exit=' + IntToStr(ResultCode) + '); retrying with --protect-for');
+        ProtectArgs := '--protect-for "' + UserName + '" "' + PlainPath + '" "' + EncPath + '"';
+        ResultCode := RunCmdCapture('"' + ExePath + '" ' + ProtectArgs, 'protect_for_' + UserName);
+      end;
+      if ResultCode <> 0 then
+      begin
+        // Last resort for older helper builds: legacy CurrentUser scope under
+        // the installer's own token. Works only when the launcher and the
+        // shortcut user are the same account.
         LogWarn('EncryptPasswordToFile: --protect-for failed (exit=' + IntToStr(ResultCode) + '); retrying with the legacy --protect verb');
         ResultCode := RunCmdCapture('"' + ExePath + '" --protect "' +
           PlainPath + '" "' + EncPath + '"', 'protect_legacy_' + UserName);
@@ -8488,6 +8534,7 @@ procedure GrantRdpLogonRight(const UserName: string);
 var
   ExePath: string;
   ResultCode: Integer;
+  OutText: string;
 begin
   LogEntry('GrantRdpLogonRight');
   if UserName = '' then
@@ -8504,12 +8551,26 @@ begin
     exit;
   end;
 
-  ResultCode := RunCmdCapture('"' + ExePath + '" --grant-rdp-right "' + UserName + '"',
-    'grdp_' + UserName);
+  // RunCmdCaptureText (not RunCmdCapture) so the helper's DIAG lines and the
+  // decisive RDP_RIGHT markers are available here for the outcome decision;
+  // the function already dumps every line into the log itself.
+  OutText := RunCmdCaptureText('"' + ExePath + '" --grant-rdp-right "' + UserName + '"',
+    'grdp_' + UserName, PS_TIMEOUT_SCRIPT, ResultCode);
 
-  if ResultCode = 0 then
+  // FIELD LESSON (log 20261123-010400): the helper can SUCCEED and still exit
+  // non-zero - a diagnostic dump crashed with AccessViolationException AFTER
+  // LsaAddAccountRights had returned 0. The captured output is therefore the
+  // authority: any RDP_RIGHT|GRANTED marker means the right was applied,
+  // regardless of the process exit code.
+  if Pos('RDP_RIGHT|GRANTED', OutText) > 0 then
   begin
-    LogInfo('GrantRdpLogonRight: SeRemoteInteractiveLogonRight granted for ' + UserName + ' (Deny right cleared when present)');
+    LogInfo('GrantRdpLogonRight: SeRemoteInteractiveLogonRight GRANTED for ' + UserName +
+      ' (helper exit=' + IntToStr(ResultCode) + '; Deny rights cleared when present)');
+    LogAudit('account-change', 'grant-logon-right', UserName, 'granted', 'required-rdp-authorisation');
+  end
+  else if ResultCode = 0 then
+  begin
+    LogInfo('GrantRdpLogonRight: helper exit=0 for ' + UserName + ' but no GRANTED marker in output');
     LogAudit('account-change', 'grant-logon-right', UserName, 'granted', 'required-rdp-authorisation');
   end
   else
@@ -8518,7 +8579,7 @@ begin
     // Administrators/Everyone, so a failure here only matters on hardened
     // systems - but it must be visible in the log when it does.
     LogWarn('GrantRdpLogonRight: helper exit=' + IntToStr(ResultCode) + ' for ' + UserName +
-      ' (non-fatal; the right is normally inherited through group membership)');
+      ' with no GRANTED marker (non-fatal; the right is normally inherited through group membership)');
     LogAudit('account-change', 'grant-logon-right', UserName, 'failed', 'required-rdp-authorisation');
   end;
   LogExit('GrantRdpLogonRight');
