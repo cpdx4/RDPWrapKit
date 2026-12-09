@@ -18,9 +18,17 @@ function Assert($condition, $description) {
     Write-Host "PASS $description"
 }
 
+function Open-LauncherShortcut($link) {
+    $start = New-Object Diagnostics.ProcessStartInfo -Property @{ FileName = $link; UseShellExecute = $true }
+    [Diagnostics.Process]::Start($start)
+}
+
 function Assert-ShortcutError($link, $expected) {
-    $process = Start-Process -FilePath $link -PassThru
+    $process = Open-LauncherShortcut $link
     try {
+        # Keep the handle valid after the dialog closes so the exit code stays available.
+        $handle = $process.Handle
+        if ($handle -eq [IntPtr]::Zero) { throw "No process handle for $link" }
         $deadline = [DateTime]::UtcNow.AddSeconds(30)
         do {
             if ($process.HasExited) { throw "Launcher exited before showing the error for $link" }
@@ -32,8 +40,10 @@ function Assert-ShortcutError($link, $expected) {
             Start-Sleep -Milliseconds 100
         } while ([DateTime]::UtcNow -lt $deadline)
         Assert ($dialog -ne [IntPtr]::Zero -and $message.Contains($expected)) "desktop shortcut displays '$expected'"
-        Assert ([LauncherDialog]::Dismiss($dialog, $process.Id) -and $process.WaitForExit(10000) -and
-            $process.ExitCode -eq 1) 'dismissing this launcher dialog returns failure'
+        Assert ([LauncherDialog]::Dismiss($dialog, $process.Id)) "posted close to launcher $($process.Id)'s verified error dialog"
+        Assert ($process.WaitForExit(10000)) "launcher $($process.Id) exited after closing its dialog"
+        $code = [LauncherDialog]::ExitCode($handle)
+        Assert ($code -eq 1) "dismissed shortcut error returns exit code 1 (observed $code)"
     } finally {
         if (!$process.HasExited) { $process.Kill() }
         $process.Dispose()
@@ -133,8 +143,8 @@ public static class LauncherDialog {
     static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     static extern IntPtr SendMessage(IntPtr window, uint msg, IntPtr length, StringBuilder buffer);
-    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint msg, IntPtr w, IntPtr l);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
     public static IntPtr Find(int pid) {
         IntPtr dialog = IntPtr.Zero;
         int owner;
@@ -154,9 +164,13 @@ public static class LauncherDialog {
     }
     public static bool Dismiss(IntPtr dialog, int pid) {
         int owner;
-        IntPtr ok = GetDlgItem(dialog, 1);
-        return ok != IntPtr.Zero && GetWindowThreadProcessId(dialog, out owner) != 0 && owner == pid &&
-            PostMessage(dialog, 0x0111, (IntPtr)1, ok);
+        return GetWindowThreadProcessId(dialog, out owner) != 0 && owner == pid &&
+            PostMessage(dialog, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+    }
+    public static uint ExitCode(IntPtr process) {
+        uint code;
+        if (!GetExitCodeProcess(process, out code)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return code;
     }
 }
 '@
@@ -165,7 +179,7 @@ public static class LauncherDialog {
         $outer.TargetPath = $exe
         $outer.Arguments = 'launch --show-errors -- "' + "$work\configured.lnk" + '"'
         $outer.Save()
-        $launcher = Start-Process -FilePath $outerLink -PassThru
+        $launcher = Open-LauncherShortcut $outerLink
         try {
             if (!$launcher.WaitForExit(45000)) {
                 $dialog = [LauncherDialog]::Find($launcher.Id)
@@ -233,11 +247,15 @@ public static class LauncherDialog {
         $outer.Arguments = 'launch --show-errors -- "' + $missing + '"'
         $outer.Save()
         Assert-ShortcutError $outerLink "Target file is missing or inaccessible: $missing"
-        $stderr = "$work\launcher.stderr"
-        $scriptLaunch = Start-Process $exe -ArgumentList ('launch -- "{0}"' -f $missing) -PassThru -RedirectStandardError $stderr
+        $start = New-Object Diagnostics.ProcessStartInfo -Property @{
+            FileName = $exe; Arguments = ('launch -- "{0}"' -f $missing)
+            UseShellExecute = $false; RedirectStandardError = $true
+        }
+        $scriptLaunch = [Diagnostics.Process]::Start($start)
         try {
-            Assert ($scriptLaunch.WaitForExit(10000) -and $scriptLaunch.ExitCode -eq 1 -and
-                [IO.File]::ReadAllText($stderr).Contains($missing)) 'default scripted launch reports failure on stderr and exits unattended'
+            Assert ($scriptLaunch.WaitForExit(10000)) 'default scripted launch exits unattended'
+            $code = $scriptLaunch.ExitCode
+            Assert ($code -eq 1 -and $scriptLaunch.StandardError.ReadToEnd().Contains($missing)) "default scripted launch returns 1 and reports missing target on stderr (observed $code)"
         } finally {
             if (!$scriptLaunch.HasExited) { $scriptLaunch.Kill() }
             $scriptLaunch.Dispose()
