@@ -1,0 +1,25 @@
+name: Launch coordinator
+
+on:
+  push:
+    branches: [feat/rdp-launch-coordinator]
+  pull_request:
+    paths:
+      - 'scripts/Coordinator/**'
+      - 'scripts/build_coordinator.ps1'
+      - 'tests/Coordinator/**'
+      - '.github/workflows/launch-coordinator.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and exercise LocalService and launcher
+        shell: powershell
+        run: ./tests/Coordinator/Test-Coordinator.ps1
