@@ -1,0 +1,184 @@
+# Run elevated on a disposable Windows desktop after building the fixture.
+param([Parameter(Mandatory)] [string] $Setup)
+$ErrorActionPreference = 'Stop'
+$name = 'RDPWrapKitLaunchCoordinator'
+$otherName = 'RDPWrapKitCoordinatorFixtureForeign'
+$root = Join-Path $env:ProgramFiles 'RDPWrapKit Coordinator Fixture'
+$dir = Join-Path $root 'Coordinator'
+$app = Join-Path $env:TEMP ("Coordinator product {0} {1}" -f [char]0x3a9, $PID)
+$exe = Join-Path $dir 'Coordinator.exe'
+$json = Join-Path $dir 'coordinator.json'
+$product = Join-Path $app 'product-fixture.txt'
+$uninstaller = Join-Path $app 'unins000.exe'
+$command = '"{0}" service' -f $exe
+$localService = New-Object PSCredential('NT AUTHORITY\LocalService', (New-Object Security.SecureString))
+$passed = 0
+
+function Check([bool] $ok, [string] $description) {
+    if (!$ok) { throw $description }
+    $script:passed++
+    Write-Host "PASS $description"
+}
+function Registration {
+    Get-CimInstance Win32_Service -Filter "Name='$name'"
+}
+function NativeSC([string[]] $options) {
+    $output = & "$env:SystemRoot\System32\sc.exe" @options
+    if ($LASTEXITCODE) { throw "sc $options returned $LASTEXITCODE. $output" }
+    $output
+}
+function Run([string] $program, [string[]] $options = @(), [switch] $Failure) {
+    $log = [IO.Path]::GetTempFileName()
+    try {
+        $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/LOG="{0}"' -f $log))
+        if ($program -eq $Setup) { $arguments += ('/DIR="{0}"' -f $app) }
+        $process = Start-Process $program -ArgumentList ($arguments + $options) -Wait -PassThru
+        if (($process.ExitCode -ne 0) -ne $Failure.IsPresent) {
+            Get-Content -LiteralPath $log | Out-Host
+            throw "$program $options exited with $($process.ExitCode)"
+        }
+        if ($Failure) { Get-Content -LiteralPath $log -Raw }
+    } finally { Remove-Item -LiteralPath $log -Force }
+}
+function Cancel-Uninstall {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class UninstallDialog {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string type, string title);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, int message, IntPtr w, IntPtr l);
+}
+'@
+    $process = Start-Process $uninstaller -PassThru
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        do {
+            $dialog = [UninstallDialog]::FindWindow('#32770', 'RDPWrapKit Coordinator Fixture Uninstall')
+            $no = [UninstallDialog]::GetDlgItem($dialog, 7)
+            if ($no -ne [IntPtr]::Zero) { break }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($no -eq [IntPtr]::Zero) { throw 'Could not locate the fixture uninstall confirmation.' }
+        if (![UninstallDialog]::PostMessage($dialog, 0x111, [IntPtr]7, $no)) { throw 'Could not select No.' }
+        if (!$process.WaitForExit(30000)) { throw 'Uninstaller did not exit after cancellation.' }
+    } finally { $process.Dispose() }
+}
+
+if ((Registration) -or (Get-Service $otherName -ErrorAction SilentlyContinue) -or (Test-Path $root) -or (Test-Path $app)) { throw 'Fixture requires a clean host.' }
+try {
+    foreach ($mode in 1, 2, 4, 5, 6) {
+        Run $Setup @("/Mode=$mode", '/COORDINATOR=1', '/SCMOffline=1')
+        Check (!(Test-Path $dir) -and !(Registration)) "maintenance mode $mode skips payload and service"
+    }
+    Run $Setup @('/Mode=3', '/SCMOffline=1')
+    Run $uninstaller '/SCMOffline=1'
+    Check (!(Test-Path $uninstaller)) 'both legacy removals succeed with an unavailable service manager'
+
+    foreach ($subflow in 'accounts','shortcuts') {
+        Run $Setup "/InstallSubflow=$subflow"
+        Check ((Test-Path $exe) -and (Test-Path $json) -and !(Test-Path $product) -and !(Registration)) "$subflow-only Install installs payload without TermWrap or service opt-in"
+        Run $uninstaller
+    }
+    Run $Setup '/COORDINATOR=0'
+    Check ((Test-Path $exe) -and (Test-Path $json) -and !(Registration) -and !(Test-Path "$app\Coordinator.exe")) 'ordinary Install packages fixed-path files without enabling the service'
+    foreach ($path in $dir, $exe, $json) {
+        $acl = Get-Acl -LiteralPath $path
+        $writeMask = [Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::ChangePermissions
+        $grants = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+            $_.IdentityReference.Value -in 'S-1-1-0','S-1-5-11','S-1-5-32-545','S-1-5-4' -and
+            $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band $writeMask)
+        }
+        Check (!$grants) "ordinary users have no write grant on $path"
+    }
+
+    [IO.File]::WriteAllText($exe, 'distinct payload used by foreign registration')
+    $hash = (Get-FileHash $exe).Hash
+    (New-Service -Name $otherName -BinaryPathName $command -StartupType Manual).Dispose()
+    try {
+        $log = Run $Setup '/COORDINATOR=1' -Failure
+        $removeLog = Run $uninstaller -Failure
+        Check ($log -match 'foreign service' -and $removeLog -match 'foreign service' -and
+            (Get-Service $otherName) -and !(Registration) -and (Get-FileHash $exe).Hash -eq $hash) 'a separately named service using the protected image prevents replacement and removal'
+    } finally { $null = NativeSC @('delete', $otherName) }
+    foreach ($foreign in 'account', 'path', 'type', 'arguments') {
+        $parameters = @{Name=$name; BinaryPathName=$command; StartupType='Manual'}
+        if ($foreign -ne 'account') { $parameters.Credential = $localService }
+        if ($foreign -eq 'path') { $parameters.BinaryPathName = '"{0}\System32\cmd.exe" service' -f $env:SystemRoot }
+        if ($foreign -eq 'arguments') { $parameters.BinaryPathName += ' extra' }
+        (New-Service @parameters).Dispose()
+        if ($foreign -eq 'type') { $null = NativeSC @('config', $name, 'type=', 'share') }
+        $before = Registration
+        foreach ($action in 'repair', 'wizard', 'standard') {
+            $log = switch ($action) {
+                repair   { Run $Setup '/COORDINATOR=1' -Failure }
+                wizard   { Run $Setup '/Mode=3' -Failure }
+                standard { Run $uninstaller -Failure }
+            }
+            $after = Registration
+            Check ($log -match 'foreign service' -and $after.PathName -ceq $before.PathName -and
+                $after.StartName -ceq $before.StartName -and $after.ServiceType -ceq $before.ServiceType -and
+                (Test-Path $product) -and (Get-FileHash $exe).Hash -eq $hash) "$action preserves foreign $foreign registration and payload"
+        }
+        $null = NativeSC @('delete', $name)
+    }
+    Run $Setup '/COORDINATOR=1'
+    $owned = Registration
+    Check ($owned.StartName -eq 'NT AUTHORITY\LocalService' -and $owned.PathName -ceq $command -and
+        $owned.ServiceType -eq 'Own Process' -and $owned.StartMode -eq 'Auto' -and $owned.State -eq 'Running') 'explicit opt-in starts a real own-process LocalService registration'
+    Cancel-Uninstall
+    Check ((Registration).ProcessId -eq $owned.ProcessId -and (Test-Path $product) -and (Test-Path $exe)) 'declining the standard uninstall confirmation leaves the running service intact'
+    foreach ($mode in 1, 2, 4, 5, 6) {
+        Run $Setup @("/Mode=$mode", '/COORDINATOR=1', '/SCMOffline=1')
+        Check ((Registration).ProcessId -eq $owned.ProcessId) "maintenance mode $mode leaves an active service running"
+    }
+    $config = '{"maxCpuPercent":93,"minAvailableMiB":789,"minAvailablePercent":12,"startupSpacingSeconds":4}'
+    [IO.File]::WriteAllText($json, $config)
+    Set-Service $name -StartupType Manual
+    Run $Setup
+    $repair = Registration
+    Check ($repair.State -eq 'Running' -and $repair.ProcessId -ne $owned.ProcessId -and $repair.StartMode -eq 'Manual' -and
+        [IO.File]::ReadAllText($json) -ceq $config) 'active repair replaces the stopped image, restarts, and preserves manual registration and configuration'
+    Stop-Service $name
+    Set-Service $name -StartupType Disabled
+    Run $Setup '/COORDINATOR=1'
+    $disabled = Registration
+    Check ($disabled.StartMode -eq 'Disabled' -and $disabled.State -eq 'Stopped' -and
+        [IO.File]::ReadAllText($json) -ceq $config) 'repair preserves disabled state and edited configuration even with opt-in switch'
+    Set-Service $name -StartupType Automatic
+    [IO.File]::WriteAllText($json, '{}')
+    $log = Run $Setup -Failure
+    Check ($log -match '(?i)(win32|sc\.exe)' -and $log -match 'coordinator\.json' -and [IO.File]::ReadAllText($json) -eq '{}') 'start failure reports a native diagnostic and preserves invalid operator configuration for repair'
+    [IO.File]::WriteAllText($json, $config)
+    Run $Setup
+
+    # Deny DELETE to administrators on this test registration, retaining WRITE_DAC for restoration.
+    $sddl = (NativeSC @('sdshow', $name) | Where-Object { $_ -match '^D:' }).Trim()
+    if (!$sddl.StartsWith('D:(')) { throw "Unexpected fixture service DACL: $sddl" }
+    $null = NativeSC @('sdset', $name, $sddl.Insert(2, '(D;;SD;;;BA)'))
+    try {
+        foreach ($action in 'wizard', 'standard') {
+            $log = if ($action -eq 'wizard') { Run $Setup '/Mode=3' -Failure } else { Run $uninstaller -Failure }
+            Check ($log -match '(?i)access is denied' -and (Registration) -and (Test-Path $product) -and
+                (Test-Path $exe) -and (Test-Path $json)) "$action aborts on native removal failure before deleting product or payload"
+        }
+    } finally { $null = NativeSC @('sdset', $name, $sddl) }
+
+    Start-Service $name
+    Run $Setup '/Mode=3'
+    Check (!(Registration) -and !(Test-Path $exe) -and !(Test-Path $json) -and !(Test-Path $product)) 'wizard removes active service and fixed-path payload after a custom DIR install'
+    Run $Setup '/COORDINATOR=1'
+    Run $uninstaller
+    Check (!(Registration) -and !(Test-Path $exe) -and !(Test-Path $json) -and !(Test-Path $uninstaller)) 'standard uninstall removes active service and fixed-path payload'
+} finally {
+    if (Registration) {
+        Stop-Service $name -ErrorAction SilentlyContinue
+        $null = NativeSC @('delete', $name)
+    }
+    if (Test-Path $uninstaller) { Run $uninstaller }
+    foreach ($path in $app, $root) {
+        if (Test-Path $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+}
+Write-Host "$passed installer lifecycle checks passed."

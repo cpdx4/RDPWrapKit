@@ -5,7 +5,8 @@ REM RDPWrapKit Build Wrapper
 REM ===========================================================================
 REM
 REM 1. Compiles RdpWrapKitHelper.exe from scripts\RdpWrapKitHelper.cs (C# source)
-REM 2. Compiles RDPWrapKit-Setup.exe from RDPWrapKit.iss (Inno Setup)
+REM 2. Builds the shared launch coordinator and its default configuration
+REM 3. Compiles RDPWrapKit-Setup.exe from RDPWrapKit.iss (Inno Setup)
 REM
 REM Step 1 invokes csc.exe directly with the same compiler lookup order used by
 REM the ISCC lookup below, so the build needs no script host.
@@ -68,7 +69,12 @@ if %SIGNONLY% equ 1 (
 )
 
 echo.
-echo === Step 2: Compile Installer ===
+echo === Step 2: Build launch coordinator ===
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%ROOT%scripts\build_coordinator.ps1"
+if errorlevel 1 exit /b 1
+
+echo.
+echo === Step 3: Compile Installer ===
 
 REM Try to find ISCC.exe in common locations (prefer Inno Setup 7, fall back to 6)
 set ISCC_EXE=

@@ -1,5 +1,69 @@
 # Shared launch coordinator
 
+## Operator guide
+
+Run the downloaded installer from PowerShell on the host, accept its usual administrator prompt and choose **Install**. The switch starts an automatic LocalService service shared by all local sessions.
+
+```powershell
+.\RDPWrapKit-Setup.exe /COORDINATOR=1
+```
+
+An ordinary Install also places the launcher and default configuration under the 64-bit Program Files directory. Enabling the service later takes another Install with the switch. Account and shortcut creation within Install support the coordinator. Maintenance modes skip it. Use elevated 64-bit PowerShell for service administration and ordinary PowerShell in the user's RDP session for launches.
+
+```powershell
+$directory = Join-Path $env:ProgramFiles 'RDPWrapKit\Coordinator'
+$launcher = Join-Path $directory 'Coordinator.exe'
+& $launcher status
+& $launcher launch -- 'C:\Macros\Start Natro.lnk'
+```
+
+Replace the sample target with an existing absolute local file. To save a launcher shortcut, choose **New → Shortcut** on the desktop and enter the following target, substituting your actual paths. An existing application shortcut retains its own arguments and working directory. Use the existing normal shortcut whenever you want a direct launch.
+
+```text
+"C:\Program Files\RDPWrapKit\Coordinator\Coordinator.exe" launch -- "C:\Macros\Start Natro.lnk"
+```
+
+The launcher prints its queue position and reason while waiting. Ctrl+C cancels the wait. Shell acceptance means Windows accepted one dispatch request. Confirm in the application that the macro started. The coordinator cannot observe later starts inside the GUI. Direct game launches and a macro's internal restarts bypass CPU/RAM admission.
+
+### Configure, disable or restore the service
+
+Administrators can edit `coordinator.json` alongside the executable. Supply all four integer settings. The CPU threshold is exclusive. Both memory thresholds are inclusive.
+
+| Setting | Allowed values | Default |
+| --- | --- | --- |
+| `maxCpuPercent` | 1–100 | 80 |
+| `minAvailableMiB` | 1–2147483647 | 2048 |
+| `minAvailablePercent` | 1–100 | 15 |
+| `startupSpacingSeconds` | 0–3600 | 30 |
+
+```powershell
+$service = 'RDPWrapKitLaunchCoordinator'
+$config = Join-Path $env:ProgramFiles 'RDPWrapKit\Coordinator\coordinator.json'
+notepad.exe $config
+# Save the file in Notepad before running the next command.
+Restart-Service -Name $service
+```
+
+A restart discards queued requests, reapplies the startup hold and collects fresh samples. Targets already launched keep running. An invalid configuration prevents startup. Run the status command for the configuration path and validation error, correct the file and start the service.
+
+To disable coordinated launches across accounts, run these commands in elevated PowerShell:
+
+```powershell
+$service = 'RDPWrapKitLaunchCoordinator'
+Set-Service -Name $service -StartupType Disabled
+Stop-Service -Name $service
+```
+
+To restore automatic startup and resume coordinated launches:
+
+```powershell
+$service = 'RDPWrapKitLaunchCoordinator'
+Set-Service -Name $service -StartupType Automatic
+Start-Service -Name $service
+```
+
+Repair with **Install** preserves the configuration and service startup type, including Disabled. Both the wizard's **Uninstall** action and Windows' standard RDPWrapKit uninstaller remove the owned service and its fixed-path files. Save a copy of the configuration before uninstalling if you want to reuse it.
+
 ## Purpose and boundaries
 
 RDPWrapKit can coordinate user-selected application launches across accounts using one host monitor. A queued launcher waits for CPU and physical-memory headroom, then issues one target dispatch from the requesting user's session and token. Existing Roblox and macro processes remain unchanged. The coordinator does not pool Roblox engines, rewrite Natro, intercept input, capture screens, change display settings, lower priorities, cap FPS or memory, stop applications, or disable other services.
