@@ -64,7 +64,9 @@ Start-Service -Name $service
 
 Repair with **Install** preserves the configuration and service startup type, including Disabled. Setup stops if an existing payload, its directory or the service definition grants untrusted write access. Restore trusted ownership and restricted permissions, then rerun Setup. Both the wizard's **Uninstall** action and Windows' standard RDPWrapKit uninstaller remove the owned service and its fixed-path files. Save a copy of the configuration before uninstalling if you want to reuse it.
 
-Setup also checks other service and driver image paths against the coordinator. It uses local volume and share information. A hostname that might designate a local share or a short name Windows might assign when creating a file can make ownership ambiguous. Setup reports the registration involved and stops before changing the payload. Inspect the named registration and resolve its image location before retrying.
+Setup checks other service and driver images against the coordinator using system-wide drive mappings and local volume and share information. It reads each file or directory through an open handle and checks a link's target before following it. An unavailable system drive, an unsupported device or relative link, an ambiguous hostname, or a possible future short name can prevent verification. Setup names the registration and stops before changing the payload. Inspect its image path and configure an absolute, system-visible location before retrying.
+
+The installer preflight requires Windows PowerShell 3.0 or later with CIM cmdlets and .NET Framework 4 or later. The automated installer suite runs on Windows Server 2022. Stock Windows 7 installations have not been tested.
 
 ## Purpose and boundaries
 

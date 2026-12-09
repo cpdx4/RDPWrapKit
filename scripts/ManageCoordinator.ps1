@@ -13,29 +13,50 @@ using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 public static class CoordinatorPreflight {
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-    static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sa, uint mode, uint flags, IntPtr template);
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-    static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder name, uint size, uint flags);
+    [StructLayout(LayoutKind.Sequential)]
+    struct UnicodeString { public ushort Length, MaximumLength; public IntPtr Buffer; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ObjectAttributes {
+        public int Length; public IntPtr Root, Name; public uint Flags; public IntPtr Security, QualityOfService;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct IoStatus { public IntPtr Status, Information; }
+    [DllImport("ntdll.dll")]
+    static extern int NtOpenFile(out SafeFileHandle file, uint access, ref ObjectAttributes attributes,
+        out IoStatus status, uint share, uint options);
+    [DllImport("ntdll.dll")]
+    static extern int NtOpenSymbolicLinkObject(out SafeFileHandle link, uint access, ref ObjectAttributes attributes);
+    [DllImport("ntdll.dll")]
+    static extern int NtQuerySymbolicLinkObject(SafeFileHandle link, ref UnicodeString target, IntPtr returnedLength);
+    [DllImport("ntdll.dll")]
+    static extern int RtlNtStatusToDosError(int status);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern uint GetFullPathName(string path, uint size, StringBuilder buffer, IntPtr part);
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
-    public static extern uint GetDriveType(string root);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern uint QueryDosDevice(string name, StringBuilder target, uint size);
     [DllImport("userenv.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool ExpandEnvironmentStringsForUser(IntPtr token, string input, StringBuilder output, uint size);
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-    static extern uint GetFileAttributes(string path);
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool DeviceIoControl(SafeFileHandle file, uint control, IntPtr input, int inputSize,
         byte[] output, int outputSize, out int returned, IntPtr overlapped);
     [StructLayout(LayoutKind.Sequential)]
     struct FileId { public long Volume, Low, High; }
+    [StructLayout(LayoutKind.Explicit, Size=52)]
+    struct LegacyFileInfo { // BY_HANDLE_FILE_INFORMATION
+        [FieldOffset(28)] public uint Volume;
+        [FieldOffset(44)] public uint IndexHigh;
+        [FieldOffset(48)] public uint IndexLow;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct AttributeTag { public uint Attributes, Tag; }
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out FileId id, int size);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle file, out LegacyFileInfo info);
     [DllImport("kernel32.dll", EntryPoint="GetFileInformationByHandleEx", SetLastError=true)]
     static extern bool GetCaseInfo(SafeFileHandle file, int infoClass, out int flags, int size);
+    [DllImport("kernel32.dll", EntryPoint="GetFileInformationByHandleEx", SetLastError=true)]
+    static extern bool GetAttributeTag(SafeFileHandle file, int infoClass, out AttributeTag info, int size);
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode)]
     static extern uint GetNamedSecurityInfo(string name, int kind, uint flags, out IntPtr owner, out IntPtr group,
         out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
@@ -56,12 +77,56 @@ public static class CoordinatorPreflight {
     }
 
     public sealed class ImageIdentity {
-        public string PathName, Id, Missing;
-        public bool Exists, CaseSensitive;
+        public string PathName, Id, ParentId, Missing, Redirect;
+        public bool Exists, CaseSensitive, IsDirectory;
     }
     public static string DosName(string name) {
         var output = new StringBuilder(32768);
         return QueryDosDevice(name, output, (uint)output.Capacity) == 0 ? null : output.ToString();
+    }
+    // Only the local volume root is opened by absolute file name. Each subsequent
+    // open has exactly one component relative to a directory handle we already hold.
+    static int OpenObject(string name, SafeFileHandle parent, bool symbolicLink, out SafeFileHandle handle) {
+        if (name.Length > 32766) throw new IOException("Service image path is too long");
+        if (parent != null && (name.Length == 0 || name == "." || name == ".." || name.IndexOfAny(new[]{'\\','/',':','\0'}) >= 0))
+            throw new IOException("Unsupported service image component " + name);
+        var chars = GCHandle.Alloc(name, GCHandleType.Pinned);
+        try {
+            ushort length = (ushort)(name.Length * 2);
+            var counted = GCHandle.Alloc(new UnicodeString { Length = length, MaximumLength = length,
+                Buffer = chars.AddrOfPinnedObject() }, GCHandleType.Pinned);
+            try {
+                var attributes = new ObjectAttributes { Length = Marshal.SizeOf(typeof(ObjectAttributes)),
+                    Root = parent == null ? IntPtr.Zero : parent.DangerousGetHandle(),
+                    Name = counted.AddrOfPinnedObject(), Flags = 0x40 }; // OBJ_CASE_INSENSITIVE
+                if (symbolicLink) return NtOpenSymbolicLinkObject(out handle, 1, ref attributes);
+                IoStatus io;
+                // FILE_READ_ATTRIBUTES | SYNCHRONIZE, share all, OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT
+                return NtOpenFile(out handle, 0x100080, ref attributes, out io, 7, 0x200020);
+            } finally { counted.Free(); }
+        } finally { chars.Free(); GC.KeepAlive(parent); }
+    }
+    static Win32Exception NativeError(int status, string path) {
+        int code = RtlNtStatusToDosError(status);
+        return new Win32Exception(code, "Cannot inspect " + path + ": " + new Win32Exception(code).Message);
+    }
+    public static string GlobalDosName(string name) {
+        string path = @"\GLOBAL??\" + name;
+        SafeFileHandle link;
+        int status = OpenObject(path, null, true, out link);
+        using (link) {
+            if (status < 0) {
+                int code = RtlNtStatusToDosError(status);
+                if (code == 2 || code == 3) return null;
+                throw NativeError(status, path);
+            }
+            var target = new UnicodeString { MaximumLength = 65534, Buffer = Marshal.AllocHGlobal(65534) };
+            try {
+                status = NtQuerySymbolicLinkObject(link, ref target, IntPtr.Zero);
+                if (status < 0) throw NativeError(status, path);
+                return Marshal.PtrToStringUni(target.Buffer, target.Length / 2);
+            } finally { Marshal.FreeHGlobal(target.Buffer); }
+        }
     }
     public static string ExpandSystem(string input) {
         if (input.IndexOf('%') < 0) return input;
@@ -70,59 +135,33 @@ public static class CoordinatorPreflight {
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot expand service environment");
         return output.ToString();
     }
-    static string FullName(string path) {
+    public static string FullName(string path) {
         var buffer = new StringBuilder(32768);
         uint size = GetFullPathName(path, (uint)buffer.Capacity, buffer, IntPtr.Zero);
         if (size == 0 || size >= buffer.Capacity) throw new IOException("Cannot normalize " + path);
         return buffer.ToString();
     }
-    static int RootLength(string path) { return path.StartsWith(@"\\?\") ? path.IndexOf('\\', 4) + 1 : 3; }
-
-    // Read a link itself before following it. Its substitute name goes back
-    // through local volume/share classification, including links to UNC paths.
-    public static string Redirect(string path) {
-        path = FullName(path);
-        int next = RootLength(path);
-        while (next < path.Length) {
-            int end = path.IndexOf('\\', next);
-            if (end < 0) end = path.Length;
-            string prefix = path.Substring(0, end);
-            uint attributes = GetFileAttributes(prefix);
-            if (attributes == UInt32.MaxValue) {
-                int code = Marshal.GetLastWin32Error();
-                if (code == 2 || code == 3) return null;
-                throw new Win32Exception(code, "Cannot inspect " + prefix);
-            }
-            if ((attributes & 1024) != 0) {
-                using (var handle = CreateFile(prefix, 0, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
-                    byte[] data = new byte[16384];
-                    int returned;
-                    if (handle.IsInvalid || !DeviceIoControl(handle, 0x900A8, IntPtr.Zero, 0, data, data.Length, out returned, IntPtr.Zero))
-                        throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot inspect reparse point " + prefix);
-                    uint tag = BitConverter.ToUInt32(data, 0);
-                    if ((tag & 0x20000000) != 0) {
-                        if (tag != 0xA0000003 && tag != 0xA000000C) throw new IOException("Unresolved local reparse point: " + prefix);
-                        int start = (tag == 0xA0000003 ? 16 : 20) + BitConverter.ToUInt16(data, 8);
-                        int count = BitConverter.ToUInt16(data, 10);
-                        if (start + count > returned) throw new IOException("Invalid reparse point: " + prefix);
-                        string target = Encoding.Unicode.GetString(data, start, count);
-                        if (tag == 0xA000000C && (BitConverter.ToUInt32(data, 16) & 1) != 0)
-                            target = path.Substring(0, next) + target;
-                        return end == path.Length ? target : target.TrimEnd('\\') + path.Substring(end);
-                    }
-                }
-            }
-            next = end + 1;
-        }
-        return null;
+    static string Substitute(SafeFileHandle file, string path, string suffix) {
+        byte[] data = new byte[16384];
+        int returned;
+        if (!DeviceIoControl(file, 0x900A8, IntPtr.Zero, 0, data, data.Length, out returned, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot read reparse point " + path);
+        uint tag = BitConverter.ToUInt32(data, 0);
+        if (tag != 0xA0000003 && tag != 0xA000000C) throw new IOException("Unsupported reparse point " + path);
+        int header = tag == 0xA0000003 ? 16 : 20;
+        int start = header + BitConverter.ToUInt16(data, 8), count = BitConverter.ToUInt16(data, 10);
+        if (returned < header || count == 0 || count % 2 != 0 || start + count > returned)
+            throw new IOException("Invalid reparse point " + path);
+        if (tag == 0xA000000C && (BitConverter.ToUInt32(data, 16) & 1) != 0)
+            throw new IOException("Cannot establish an absolute target for relative reparse point " + path);
+        return Encoding.Unicode.GetString(data, start, count).TrimEnd('\\') + suffix;
     }
     static readonly Regex ShortName = new Regex(@"^[^.\\ ]{1,6}~[0-9]{1,6}(?:\.[^.\\ ]{1,3})?$", RegexOptions.CultureInvariant);
     public static bool Collision(ImageIdentity expected, ImageIdentity other) {
         if (expected.Exists && other.Exists) return expected.Id == other.Id;
         if (expected.Exists != other.Exists) {
             if (!expected.Exists || other.Missing.LastIndexOf('\\') != 0 || !ShortName.IsMatch(other.Missing.Substring(1))) return false;
-            string parent = expected.PathName.Substring(0, expected.PathName.LastIndexOf('\\'));
-            return Identify(parent).Id == other.Id; // replacement can assign a new short name
+            return expected.ParentId == other.Id; // replacement can assign a new short name
         }
         if (expected.Id != other.Id) return false; // IDs of the nearest existing directories
         string[] a = expected.Missing.Split('\\'), b = other.Missing.Split('\\');
@@ -132,35 +171,62 @@ public static class CoordinatorPreflight {
             if (!String.Equals(a[i], b[i], comparison) && !ShortName.IsMatch(b[i])) return false;
         return true;
     }
-    // Resolve a missing leaf through its first existing ancestor, including
-    // junctions and short directory names. File IDs also recognize hard links.
-    public static ImageIdentity Identify(string path) {
-        string current = FullName(path), suffix = "";
-        int rootLength = RootLength(current);
-        while (current != null) {
-            using (var handle = CreateFile(current, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
-                if (!handle.IsInvalid) {
-                    var final = new StringBuilder(32768);
-                    uint len = GetFinalPathNameByHandle(handle, final, (uint)final.Capacity, 1);
-                    if (len == 0 || len >= final.Capacity) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot resolve " + current);
-                    var result = new ImageIdentity { PathName = final.ToString().TrimEnd('\\') + suffix, Missing = suffix, Exists = suffix.Length == 0 };
-                    FileId id;
-                    if (!GetFileInformationByHandleEx(handle, 18, out id, Marshal.SizeOf(typeof(FileId))))
-                        throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot identify " + current);
-                    result.Id = id.Volume + "/" + id.Low + "/" + id.High;
-                    int flags;
-                    if (!result.Exists && GetCaseInfo(handle, 23, out flags, 4)) result.CaseSensitive = (flags & 1) != 0;
-                    return result;
-                }
-                int error = Marshal.GetLastWin32Error();
-                if (error != 2 && error != 3) throw new Win32Exception(error, "Cannot resolve " + current + ": " + new Win32Exception(error).Message);
-            }
-            if (current.Length <= rootLength) break;
-            int slash = current.LastIndexOf('\\');
-            suffix = current.Substring(slash) + suffix;
-            current = current.Substring(0, Math.Max(rootLength, slash));
+    static string FileIdentity(SafeFileHandle file, string path) {
+        if (Environment.OSVersion.Version < new Version(6, 2)) {
+            LegacyFileInfo info;
+            if (!GetFileInformationByHandle(file, out info)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot identify " + path);
+            if ((info.IndexHigh | info.IndexLow) == 0) throw new IOException("No file ID available for " + path);
+            return info.Volume + "/" + info.IndexHigh + "/" + info.IndexLow;
         }
-        throw new IOException("Cannot identify the local volume for " + path);
+        FileId id;
+        if (!GetFileInformationByHandleEx(file, 18, out id, Marshal.SizeOf(typeof(FileId))))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot identify " + path);
+        return id.Volume + "/" + id.Low + "/" + id.High;
+    }
+    // The first missing component leaves us holding its parent. An existing link
+    // gives us its substitute name through that same handle. Neither the link nor
+    // a previously inspected parent is reopened by pathname.
+    public static ImageIdentity Inspect(string device, string tail) {
+        if (!Regex.IsMatch(device, @"^\\Device\\[^\\/:]+$", RegexOptions.IgnoreCase) ||
+            !tail.StartsWith(@"\") || tail.Contains("/") || Regex.IsMatch(tail, @"(?:^|\\)\.{1,2}(?:\\|$)|\\\\"))
+            throw new IOException("Unsupported local image path " + device + tail);
+        string path = device + tail.TrimEnd('\\'), current = device, parentId = null;
+        SafeFileHandle handle;
+        int status = OpenObject(device + @"\", null, false, out handle);
+        try {
+            if (status < 0) throw NativeError(status, device);
+            while (true) {
+                AttributeTag info;
+                if (!GetAttributeTag(handle, 9, out info, Marshal.SizeOf(typeof(AttributeTag))))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot inspect attributes on " + current);
+                string suffix = path.Substring(current.Length);
+                if ((info.Tag & 0x20000000) != 0)
+                    return new ImageIdentity { Redirect = Substitute(handle, current, suffix) };
+                bool directory = (info.Attributes & 16) != 0;
+                if (suffix.Length > 0 && directory) {
+                    int end = path.IndexOf('\\', current.Length + 1);
+                    if (end < 0) end = path.Length;
+                    string component = path.Substring(current.Length + 1, end - current.Length - 1);
+                    if (end == path.Length) parentId = FileIdentity(handle, current);
+                    SafeFileHandle child;
+                    status = OpenObject(component, handle, false, out child);
+                    if (status >= 0) {
+                        handle.Dispose();
+                        handle = child;
+                        current = path.Substring(0, end);
+                        continue;
+                    }
+                    if (child != null) child.Dispose();
+                    int code = RtlNtStatusToDosError(status);
+                    if (code != 2 && code != 3) throw NativeError(status, path.Substring(0, end));
+                }
+                var result = new ImageIdentity { PathName = path, Missing = suffix, Exists = suffix.Length == 0,
+                    IsDirectory = directory, Id = FileIdentity(handle, current), ParentId = parentId };
+                int flags;
+                if (!result.Exists && GetCaseInfo(handle, 23, out flags, 4)) result.CaseSensitive = (flags & 1) != 0;
+                return result;
+            }
+        } finally { if (handle != null) handle.Dispose(); }
     }
 }
 '@
@@ -185,8 +251,12 @@ function Get-CoordinatorNamespace {
     foreach ($volume in Get-CimInstance Win32_Volume -Property DeviceID,DriveType) {
         if ($volume.DriveType -notin 2,3,5,6) { continue }
         $guid = $volume.DeviceID.TrimEnd('\')
-        $device = [CoordinatorPreflight]::DosName($guid.Substring(4))
-        if ($device) { $space.Volumes[$device] = $guid }
+        $volumeName = $guid.Substring(4)
+        $device = [CoordinatorPreflight]::GlobalDosName($volumeName)
+        if ($device -match '^\\Device\\[^\\/]+$') {
+            $space.Volumes[$device] = $guid
+            $space.Drives[$volumeName] = $device
+        }
     }
     foreach ($share in Get-CimInstance Win32_Share -Property Name,Path,Type) {
         if ($share.Path -and ($share.Type -band 65535) -eq 0) { $space.Shares[$share.Name] = $share.Path }
@@ -199,24 +269,42 @@ function Get-CoordinatorNamespace {
     return $space
 }
 
-# Reduce names to a verified local volume. Device and share lookup uses local
-# metadata only. An ambiguous hostname may still name a local published share.
+# Expand ordinary names in their original volume or UNC share before replacing
+# the root. Literal namespaces and reparse substitutes retain their components.
 function Resolve-CoordinatorReference([string]$Reference, [bool]$Driver, $Space) {
     $path = [CoordinatorPreflight]::ExpandSystem($Reference)
     $ambiguous = ''
     if ($path -match '%[^%]+%') { throw "Unresolved machine environment variable in service image $Reference" }
     $literal = $false
     for ($depth = 0; $depth -lt 32; $depth++) {
-        $namespace = $path -match '^(?:\\\\[?.]\\|\\(?:\?\?|Global\?\?|DosDevices)\\)'
+        $prefix = '^(?:\\\\[?.]\\|\\(?:\?\?|Global\?\?|DosDevices)\\)'
+        if ($path.Contains('/')) {
+            $ordinary = $path.Replace('/', '\')
+            if ($literal -or $ordinary -match $prefix -or $ordinary -match '^\\Device\\') {
+                throw "Unsupported separator in literal service image $Reference"
+            }
+            $path = $ordinary
+        }
+        $namespace = $path -match $prefix
         if ($namespace) {
             $path = $path.Substring($Matches[0].Length)
             $literal = $true
             if ($path -match '^UNC\\') { $path = '\\' + $path.Substring(4) }
-            elseif ($path -match '^GLOBALROOT\\') { $path = $path.Substring(10) }
+            elseif ($path -match '^GLOBALROOT\\') {
+                $path = $path.Substring(10)
+                if ($path -notmatch '^\\Device\\') { throw "Unsupported global object in service image $Reference" }
+            }
+        } elseif (!$literal -and ($path.StartsWith('\\') -or $path -match '^[A-Z]:\\')) {
+            $path = [CoordinatorPreflight]::FullName($path)
+            if ($path -match $prefix) { throw "Unsupported DOS device in service image $Reference" }
         }
-        if ($path -match '^\\Device\\(?:Mup|LanmanRedirector)\\(?:;[^\\]+\\)?(.+)$') { $path = '\\' + $Matches[1] }
+        if ($path -match '^\\Device\\(?:Mup|LanmanRedirector)\\(?:;[^\\]+\\)?(.+)$') {
+            $path = '\\' + $Matches[1]
+            $literal = $true
+        }
         if ($path -match '^\\\\([^\\]+)\\([^\\]+)(\\.*)?$') {
             $server, $share, $tail = $Matches[1].TrimEnd('.'), $Matches[2], $Matches[3]
+            if ($literal -and $tail -match '(?:^|\\)\.{1,2}(?:\\|$)|\\\\') { throw "Unsupported literal UNC components in $Reference" }
             if (!$Space.Shares.ContainsKey($share)) { return }
             if (!$Space.Hosts.ContainsKey($server)) {
                 $address = $null
@@ -227,35 +315,27 @@ function Resolve-CoordinatorReference([string]$Reference, [bool]$Driver, $Space)
             $path = $Space.Shares[$share].TrimEnd('\') + $tail
             continue
         }
-        if ($path -match '^\\Device\\[^\\]+') {
-            $device = $Matches[0]
+        if ($path.StartsWith('\\')) { throw "Unsupported UNC image $Reference" }
+        if ($path -match '^(\\Device\\[^\\]+)(\\.*)?$') {
+            $device, $tail = $Matches[1], $Matches[2]
             if (!$Space.Volumes.ContainsKey($device)) { throw "Unresolved device image $Reference. Identify its backing volume before retrying." }
-            $path = $Space.Volumes[$device].Substring(4) + $path.Substring($device.Length)
-            $namespace = $true
-        }
-        if ($namespace -and $path -match '^Volume\{[0-9a-f-]{36}\}\\') {
-            $local = '\\?\' + $path
-            if ([CoordinatorPreflight]::GetDriveType('\\?\' + $Matches[0]) -notin 2,3,5,6) { throw "Unresolved local volume in $Reference" }
-            $rootSize = 4 + $Matches[0].Length
-        } elseif ($path -match '^([A-Za-z]:)[\\/]') {
-            $drive = $Matches[1]
-            if ($Space.Drives.ContainsKey($drive)) { $path = $Space.Drives[$drive] + $path.Substring(2); continue }
-            $device = [CoordinatorPreflight]::DosName($drive)
-            if (!$device) { throw "Unresolved drive $drive in service image $Reference" }
+        } elseif ($namespace -and $path -match '^(Volume\{[0-9a-f-]{36}\})(\\.*)?$') {
+            $volume, $tail = $Matches[1], $Matches[2]
+            $device = $Space.Drives[$volume]
+            if (!$device) { throw "Unresolved local volume in $Reference" }
+        } elseif ($path -match '^([A-Z]:)(\\.*)$') {
+            $drive, $tail = $Matches[1], $Matches[2]
+            if (!$Space.Drives.ContainsKey($drive)) { $Space.Drives[$drive] = [CoordinatorPreflight]::GlobalDosName($drive) }
+            $device = $Space.Drives[$drive]
+            if (!$device) { throw "Unresolved drive $drive in the system namespace for service image $Reference" }
             if (!$Space.Volumes.ContainsKey($device)) {
-                $Space.Drives[$drive] = $device
-                $path = $device + $path.Substring(2)
+                if ($device -notmatch '^(?:\\Device\\|\\(?:\?\?|Global\?\?)\\|\\\\)') { throw "Unsupported drive backing for $Reference" }
+                $path = $device.TrimEnd('\') + $tail
+                $literal = $true
                 continue
             }
-            $local = if ($literal) { '\\?\' + $path } else { $path }
-            $rootSize = if ($literal) { 7 } else { 3 }
         } elseif ($namespace) {
-            $parts = $path -split '\\',2
-            if ($parts.Count -lt 2) { return } # object itself, without a child image
-            $target = [CoordinatorPreflight]::DosName($parts[0])
-            if (!$target) { throw "Unresolved DOS device in service image $Reference" }
-            $path = $target + '\' + $parts[1]
-            continue
+            throw "Unsupported DOS device in service image $Reference. Configure a system-visible volume path."
         } elseif ($path -match '^\\SystemRoot\\') {
             $path = $Space.SystemRoot + $path.Substring(11)
             continue
@@ -267,12 +347,21 @@ function Resolve-CoordinatorReference([string]$Reference, [bool]$Driver, $Space)
             continue
         } else { throw "Unresolved relative service image $Reference. Configure an absolute local image." }
 
-        if ($local.Substring($rootSize) -match '[<>"|?*]') { return }
-        $stream = $local.IndexOf(':', $rootSize)
-        if ($stream -ge 0) { $local = $local.Substring(0, $stream) } # replacing a file also replaces its streams
-        $redirect = [CoordinatorPreflight]::Redirect($local)
-        if ($redirect) { $path = $redirect; continue }
-        return [pscustomobject]@{ Path=$local; Ambiguous=$ambiguous }
+        if (!$tail) { $tail = '\' }
+        if ($tail -match '[<>"|?*]') {
+            if ($literal) { throw "Unsupported literal image component in $Reference" }
+            return
+        }
+        $stream = $tail.IndexOf(':')
+        if ($stream -ge 0) { $tail = $tail.Substring(0, $stream) } # replacing a file also replaces its streams
+        $identity = [CoordinatorPreflight]::Inspect($device, $tail)
+        if ($identity.Redirect) {
+            $path = $identity.Redirect
+            if ($path -notmatch $prefix -and $path -notmatch '^(?:\\Device\\|\\\\)') { throw "Unsupported reparse target in $Reference" }
+            $literal = $true
+            continue
+        }
+        return [pscustomobject]@{ Path=$path; Identity=$identity; Ambiguous=$ambiguous }
     }
     throw "Unresolved or cyclic service image $Reference"
 }
@@ -280,13 +369,36 @@ function Resolve-CoordinatorReference([string]$Reference, [bool]$Driver, $Space)
 function Check-CoordinatorReference($Reference, $Name, $Driver, $Destination, $Space) {
     $resolved = Resolve-CoordinatorReference $Reference $Driver $Space
     if (!$resolved) { return $false }
-    $identity = [CoordinatorPreflight]::Identify($resolved.Path)
+    $identity = $resolved.Identity
     if ([CoordinatorPreflight]::Collision($Destination, $identity)) {
         $why = $resolved.Ambiguous
         if (!$identity.Exists) { $why += ' Possible destination or future short name.' }
         throw "A foreign service may use the coordinator image through $Reference. Check $Name before retrying. $why"
     }
-    return $identity.Exists
+    return $identity.Exists -and !$identity.IsDirectory
+}
+
+function Check-CoordinatorRegistration($Name, [string]$Command, [bool]$Driver, $Destination, $Space) {
+    try {
+        $command = [CoordinatorPreflight]::ExpandSystem($Command.Trim())
+        if (!$command) { return }
+        if ($command.StartsWith('"')) {
+            $end = $command.IndexOf('"', 1)
+            if ($end -lt 1 -or ($Driver -and $end -ne $command.Length - 1)) { throw 'Unresolved quoted image path.' }
+            $candidates = @($command.Substring(1, $end - 1))
+        } elseif ($Driver) {
+            $candidates = @($command)
+        } else {
+            $candidates = @(foreach ($match in [regex]::Matches($command, '\s+|$')) { $command.Substring(0, $match.Index) })
+        }
+        foreach ($candidate in $candidates) {
+            $found = Check-CoordinatorReference $candidate $Name $Driver $Destination $Space
+            if (!$Driver -and ($candidate -split '[\\/]')[-1] -notmatch '\.') {
+                # A service can run an exact extensionless file or an .exe candidate.
+                $null = Check-CoordinatorReference ($candidate + '.exe') $Name $false $Destination $Space
+            } elseif ($found) { break }
+        }
+    } catch { throw "Check the image location of registration '$Name' before retrying. $($_.Exception.Message)" }
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -314,26 +426,17 @@ foreach ($path in @($Image, $config, $directory, (Split-Path $directory), $progr
 Check-Permissions $ServiceName 2 0x500D0002 # service change-config, delete, change ACL/owner, generic write/all
 Check-Permissions "MACHINE\SYSTEM\CurrentControlSet\Services\$ServiceName" 4 0x500D0026 # set value, create subkey/link, delete, ACL/owner, generic write/all
 
-$destination = [CoordinatorPreflight]::Identify($Image)
 $space = Get-CoordinatorNamespace
+$drive = $Image.Substring(0,2)
+$backing = [CoordinatorPreflight]::GlobalDosName($drive)
+if (!$backing -or $backing -ne [CoordinatorPreflight]::DosName($drive) -or !$space.Volumes.ContainsKey($backing)) {
+    throw "Cannot verify the installer and system use the same local Program Files drive $drive."
+}
+$destination = (Resolve-CoordinatorReference $Image $false $space).Identity
 $services = foreach ($class in 'Win32_Service', 'Win32_SystemDriver') {
     Get-CimInstance $class -Property Name,PathName -Filter "Name <> '$ServiceName'"
 }
 foreach ($service in $services) {
-    $command = [CoordinatorPreflight]::ExpandSystem(([string]$service.PathName).Trim())
-    if (!$command) { continue }
     $driver = $service.CimClass.CimClassName -eq 'Win32_SystemDriver'
-    if ($command.StartsWith('"')) {
-        $end = $command.IndexOf('"', 1)
-        if ($end -lt 1) { continue }
-        $candidates = @($command.Substring(1, $end - 1))
-    } else {
-        # CreateProcess tries successive whitespace boundaries for an unquoted image.
-        $candidates = @(foreach ($match in [regex]::Matches($command, '\s+|$')) { $command.Substring(0, $match.Index) })
-    }
-    foreach ($candidate in $candidates) {
-        $imageName = $candidate
-        if (($imageName -split '[\\/]')[-1] -notmatch '\.') { $imageName += '.exe' }
-        if (Check-CoordinatorReference $imageName $service.Name $driver $destination $space) { break }
-    }
+    Check-CoordinatorRegistration $service.Name $service.PathName $driver $destination $space
 }

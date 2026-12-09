@@ -118,12 +118,13 @@ try {
         $space = Get-CoordinatorNamespace
         $space.Shares['fixture-share'] = $dir
         $space.Drives['J:'] = '\\localhost\fixture-share'
-        $destination = [CoordinatorPreflight]::Identify($exe)
+        $destination = (Resolve-CoordinatorReference $exe $false $space).Identity
         $volumePath = (Get-Volume -DriveLetter $exe[0]).Path
         $device = [CoordinatorPreflight]::DosName($volumePath.Substring(4).TrimEnd('\'))
         $ntImage = $device + $exe.Substring(2)
         foreach ($reference in @(
             '\\localhost\fixture-share\Coordinator.exe', '\\?\UNC\localhost\fixture-share\Coordinator.exe',
+            '\\localhost\fixture-share\..\Coordinator.exe', '\\localhost\fixture-share/Coordinator.exe',
             '\??\UNC\localhost\fixture-share\Coordinator.exe', 'J:\Coordinator.exe',
             ('\\.\' + $volumePath.Substring(4) + $exe.Substring(3)),
             ('\\?\GLOBALROOT' + $ntImage), $ntImage, ('\DosDevices\' + $exe)
@@ -141,9 +142,64 @@ try {
         $resolved = Resolve-CoordinatorReference 'System32\drivers\example.sys' $true $space
         Check ($resolved.Path -eq $expected) 'relative driver image resolves from the Windows directory'
         Check ([CoordinatorPreflight]::ExpandSystem('%SystemRoot%\System32') -eq "$env:SystemRoot\System32") 'service variables expand in the system environment'
-        $different = [CoordinatorPreflight]::Identify($json)
+        $different = (Resolve-CoordinatorReference $json $false $space).Identity
         $different.PathName = $destination.PathName.ToLowerInvariant()
         Check (![CoordinatorPreflight]::Collision($destination, $different)) 'distinct existing file IDs prevail over case-folded matching names'
+        function RegistrationError($imageCommand, [bool]$driver) {
+            try { Check-CoordinatorRegistration $otherName $imageCommand $driver $destination $space }
+            catch { return $_.Exception.Message }
+        }
+        $prefix = Join-Path $root 'fixture-driver'
+        $driverImage = "$prefix full.sys"
+        $extensionless = Join-Path $root 'fixture-module'
+        $null = New-Item -ItemType HardLink -Path $driverImage -Target $exe
+        $null = New-Item -ItemType HardLink -Path $extensionless -Target $exe
+        try {
+            [IO.File]::WriteAllText("$prefix.exe", 'unrelated earlier command prefix')
+            [IO.File]::WriteAllText("$extensionless.exe", 'unrelated sibling')
+            $reason = RegistrationError $driverImage $true
+            Check ($reason -match 'foreign service' -and $reason.Contains($otherName)) 'driver uses its entire unquoted filename despite an existing executable at an earlier space'
+            $reason = RegistrationError ('"{0}" argument' -f $extensionless) $false
+            Check ($reason -match 'foreign service' -and $reason.Contains($otherName)) 'service checks the exact extensionless image even when its .exe sibling exists'
+        } finally { Remove-Item -LiteralPath $driverImage, $extensionless, "$prefix.exe", "$extensionless.exe" }
+        foreach ($reference in '%RDPWRAPKIT_FIXTURE_UNDEFINED%\image.exe', '\\.\RdpWrapKitFixtureDevice') {
+            $reason = RegistrationError $reference $false
+            Check ($reason -match 'unresolved|unsupported' -and $reason.Contains($otherName)) "unresolved image identifies the registration to inspect: $reference"
+        }
+        $letter = 90..68 | ForEach-Object { '{0}:' -f [char]$_ } | Where-Object { ![CoordinatorPreflight]::DosName($_) } | Select-Object -First 1
+        if (!$letter) { throw 'Fixture needs one unused local drive letter.' }
+        & "$env:SystemRoot\System32\subst.exe" $letter $root
+        if ($LASTEXITCODE) { throw "Cannot create the fixture's logon-local mapping for $letter" }
+        try {
+            $reason = RegistrationError "$letter\Coordinator.exe" $false
+            Check ($reason -match 'unresolved drive' -and $reason.Contains($otherName)) 'an installer-logon-only drive cannot establish a distinct service image'
+            $space.Drives[$letter] = $device + $dir.Substring(2)
+            $reason = RegistrationError "$letter\Coordinator.exe" $false
+            Check ($reason -match 'foreign service' -and $reason.Contains($otherName)) 'service follows system-visible backing metadata when the installer drive maps elsewhere'
+        } finally {
+            & "$env:SystemRoot\System32\subst.exe" $letter /D
+            if ($LASTEXITCODE) { throw "Cannot remove the fixture mapping for $letter" }
+        }
+        $changing = Join-Path $root 'changing fixture directory'
+        $probe = Join-Path $changing 'Coordinator.exe'
+        $null = [IO.Directory]::CreateDirectory($changing)
+        try {
+            [IO.File]::WriteAllText($probe, 'separate local file')
+            $initial = (Resolve-CoordinatorReference $probe $false $space).Identity
+            Check ($initial.Exists -and $initial.Id -ne $destination.Id) 'ordinary component initially leads to a distinct local file'
+            [IO.File]::Delete($probe)
+            [IO.Directory]::Delete($changing)
+            $null = New-Item -ItemType Junction -Path $changing -Target $dir
+            $observation = [CoordinatorPreflight]::Inspect($device, $probe.Substring(2))
+            Check ($observation.Redirect -and !$observation.Id) 'a new intermediate junction interrupts the native identity open and returns its substitute name'
+            $reason = RegistrationError ('"{0}"' -f $probe) $false
+            Check ($reason -match 'foreign service') 'the separately classified junction target identifies the registered image'
+        } finally {
+            if ([IO.Directory]::Exists($changing)) {
+                if (!([IO.File]::GetAttributes($changing) -band [IO.FileAttributes]::ReparsePoint)) { [IO.File]::Delete($probe) }
+                [IO.Directory]::Delete($changing)
+            }
+        }
     }
     $aliasDir = Join-Path $root 'aliased directory'
     $null = New-Item -ItemType Junction -Path $aliasDir -Target $dir
