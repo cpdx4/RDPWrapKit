@@ -101,6 +101,50 @@ try {
 
     [IO.File]::WriteAllText($exe, 'distinct payload used by foreign registration')
     $hash = (Get-FileHash $exe).Hash
+    $saved = Join-Path $root 'saved fixture payload'
+    Move-Item $dir $saved
+    (New-Service -Name $otherName -BinaryPathName ('"{0}\COORDI~1\COORDI~1.EXE" service' -f $root) -StartupType Manual).Dispose()
+    try {
+        $log = Run $Setup -Failure
+        Check ($log -match 'short name' -and !(Test-Path $dir)) 'possible future short names for both missing directory and image prevent first copy'
+    } finally {
+        $null = NativeSC @('delete', $otherName)
+        Move-Item $saved $dir
+    }
+    # Exercise the production classifier with local share and drive metadata.
+    # Synthetic names avoid creating shares, connecting a drive or loading a driver.
+    & {
+        . "$PSScriptRoot\..\scripts\ManageCoordinator.ps1" -Image $exe -ServiceName $name
+        $space = Get-CoordinatorNamespace
+        $space.Shares['fixture-share'] = $dir
+        $space.Drives['J:'] = '\\localhost\fixture-share'
+        $destination = [CoordinatorPreflight]::Identify($exe)
+        $volumePath = (Get-Volume -DriveLetter $exe[0]).Path
+        $device = [CoordinatorPreflight]::DosName($volumePath.Substring(4).TrimEnd('\'))
+        $ntImage = $device + $exe.Substring(2)
+        foreach ($reference in @(
+            '\\localhost\fixture-share\Coordinator.exe', '\\?\UNC\localhost\fixture-share\Coordinator.exe',
+            '\??\UNC\localhost\fixture-share\Coordinator.exe', 'J:\Coordinator.exe',
+            ('\\.\' + $volumePath.Substring(4) + $exe.Substring(3)),
+            ('\\?\GLOBALROOT' + $ntImage), $ntImage, ('\DosDevices\' + $exe)
+        )) {
+            $reason = ''
+            try { Check-CoordinatorReference $reference 'fixture' $true $destination $space } catch { $reason = $_.Exception.Message }
+            Check ($reason -match 'foreign service') "local reference resolves to protected file: $reference"
+        }
+        $reason = ''
+        try { Check-CoordinatorReference '\\unknown-host.invalid\fixture-share\Coordinator.exe' 'fixture' $false $destination $space } catch { $reason = $_.Exception.Message }
+        Check ($reason -match 'ambiguous' -and $reason -match 'fixture-share') 'inconclusive hostname with colliding local share fails without resolving the remote hostname'
+        Check-CoordinatorReference '\\unknown-host.invalid\fixture-share\distinct.exe' 'fixture' $false $destination $space
+        Check $true 'clearly distinct UNC file passes using only local share metadata'
+        $expected = Join-Path $env:SystemRoot 'System32\drivers\example.sys'
+        $resolved = Resolve-CoordinatorReference 'System32\drivers\example.sys' $true $space
+        Check ($resolved.Path -eq $expected) 'relative driver image resolves from the Windows directory'
+        Check ([CoordinatorPreflight]::ExpandSystem('%SystemRoot%\System32') -eq "$env:SystemRoot\System32") 'service variables expand in the system environment'
+        $different = [CoordinatorPreflight]::Identify($json)
+        $different.PathName = $destination.PathName.ToLowerInvariant()
+        Check (![CoordinatorPreflight]::Collision($destination, $different)) 'distinct existing file IDs prevail over case-folded matching names'
+    }
     $aliasDir = Join-Path $root 'aliased directory'
     $null = New-Item -ItemType Junction -Path $aliasDir -Target $dir
     try {

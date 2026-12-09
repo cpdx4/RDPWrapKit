@@ -64,6 +64,8 @@ Start-Service -Name $service
 
 Repair with **Install** preserves the configuration and service startup type, including Disabled. Setup stops if an existing payload, its directory or the service definition grants untrusted write access. Restore trusted ownership and restricted permissions, then rerun Setup. Both the wizard's **Uninstall** action and Windows' standard RDPWrapKit uninstaller remove the owned service and its fixed-path files. Save a copy of the configuration before uninstalling if you want to reuse it.
 
+Setup also checks other service and driver image paths against the coordinator. It uses local volume and share information. A hostname that might designate a local share or a short name Windows might assign when creating a file can make ownership ambiguous. Setup reports the registration involved and stops before changing the payload. Inspect the named registration and resolve its image location before retrying.
+
 ## Purpose and boundaries
 
 RDPWrapKit can coordinate user-selected application launches across accounts using one host monitor. A queued launcher waits for CPU and physical-memory headroom, then issues one target dispatch from the requesting user's session and token. Existing Roblox and macro processes remain unchanged. The coordinator does not pool Roblox engines, rewrite Natro, intercept input, capture screens, change display settings, lower priorities, cap FPS or memory, stop applications, or disable other services.
