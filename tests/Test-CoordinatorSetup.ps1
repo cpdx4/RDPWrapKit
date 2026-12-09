@@ -11,6 +11,7 @@ $json = Join-Path $dir 'coordinator.json'
 $product = Join-Path $app 'product-fixture.txt'
 $uninstaller = Join-Path $app 'unins000.exe'
 $command = '"{0}" service' -f $exe
+$lock = Join-Path $env:ProgramFiles 'RDPWrapKitLaunchCoordinator.lock'
 $localService = New-Object PSCredential('NT AUTHORITY\LocalService', (New-Object Security.SecureString))
 $passed = 0
 
@@ -66,12 +67,17 @@ public static class UninstallDialog {
     } finally { $process.Dispose() }
 }
 
-if ((Registration) -or (Get-Service $otherName -ErrorAction SilentlyContinue) -or (Test-Path $root) -or (Test-Path $app)) { throw 'Fixture requires a clean host.' }
+if ((Registration) -or (Get-Service $otherName -ErrorAction SilentlyContinue) -or (Test-Path $root) -or (Test-Path $app) -or (Test-Path $lock)) { throw 'Fixture requires a clean host.' }
 try {
     foreach ($mode in 1, 2, 4, 5, 6) {
         Run $Setup @("/Mode=$mode", '/COORDINATOR=1', '/SCMOffline=1')
         Check (!(Test-Path $dir) -and !(Registration)) "maintenance mode $mode skips payload and service"
     }
+    [IO.File]::WriteAllText($lock, 'existing administrator file')
+    try {
+        $log = Run $Setup @('/Mode=3', '/SCMOffline=1') -Failure
+        Check ($log -match 'existing lock file' -and [IO.File]::ReadAllText($lock) -ceq 'existing administrator file') 'legacy removal preserves a pre-existing lock filename and its contents'
+    } finally { Remove-Item $lock }
     Run $Setup @('/Mode=3', '/SCMOffline=1')
     Run $uninstaller '/SCMOffline=1'
     Check (!(Test-Path $uninstaller)) 'both legacy removals succeed with an unavailable service manager'
@@ -108,6 +114,19 @@ try {
             Check ($log -match 'foreign service' -and (Get-FileHash $exe).Hash -eq $hash) 'a foreign directory alias of the existing image refuses wizard removal'
         } finally { $null = NativeSC @('delete', $otherName) }
     } finally { [IO.Directory]::Delete($aliasDir) }
+    $volume = (Get-Volume -DriveLetter $exe[0]).Path
+    if ($volume -notlike '\\?\Volume*') { throw "Cannot identify fixture volume: $volume" }
+    $volumeImage = $volume + $exe.Substring(3)
+    (New-Service -Name $otherName -BinaryPathName ('"{0}" service' -f $volumeImage) -StartupType Manual).Dispose()
+    try {
+        $log = Run $Setup -Failure
+        Check ($log -match 'foreign service' -and (Get-FileHash $exe).Hash -eq $hash) 'local volume GUID image of separately named registration prevents replacement'
+        Move-Item $exe "$exe.saved"
+        try {
+            $log = Run $Setup -Failure
+            Check ($log -match 'foreign service' -and !(Test-Path $exe)) 'local volume GUID image with missing leaf prevents first copy'
+        } finally { Move-Item "$exe.saved" $exe }
+    } finally { $null = NativeSC @('delete', $otherName) }
     $hardlink = Join-Path $root 'independent-name.exe'
     $null = New-Item -ItemType HardLink -Path $hardlink -Target $exe
     (New-Service -Name $otherName -BinaryPathName ('"{0}" service' -f $hardlink) -StartupType Manual).Dispose()
@@ -171,6 +190,18 @@ try {
         $log = Run $Setup -Failure
         Check ($log -match 'unsafe permissions' -and (Registration).ProcessId -eq $owned.ProcessId) 'untrusted service change-config grant refuses active repair'
     } finally { $null = NativeSC @('sdset', $name, $sddl) }
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$name"
+    $keyAcl = Get-Acl $key
+    $original = $keyAcl.Sddl
+    $keyAcl.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule($untrusted, 'SetValue', 'Allow')))
+    Set-Acl $key $keyAcl
+    try {
+        $log = Run $Setup -Failure
+        Check ($log -match 'unsafe permissions' -and (Registration).ProcessId -eq $owned.ProcessId) 'untrusted write access to stored service definition refuses active repair'
+    } finally {
+        $keyAcl.SetSecurityDescriptorSddlForm($original)
+        Set-Acl $key $keyAcl
+    }
     Cancel-Uninstall
     Check ((Registration).ProcessId -eq $owned.ProcessId -and (Test-Path $product) -and (Test-Path $exe)) 'declining the standard uninstall confirmation leaves the running service intact'
     foreach ($mode in 1, 2, 4, 5, 6) {
@@ -186,7 +217,12 @@ try {
         [IO.File]::ReadAllText($json) -ceq $config) 'active repair replaces the stopped image, restarts, and preserves manual registration and configuration'
     Stop-Service $name
     Set-Service $name -StartupType Disabled
-    Run $Setup '/COORDINATOR=1'
+    $sddl = (NativeSC @('sdshow', $name) | Where-Object { $_ -match '^D:' }).Trim()
+    $null = NativeSC @('sdset', $name, $sddl.Insert(2, '(D;;RPWP;;;BA)'))
+    try {
+        Run $Setup '/COORDINATOR=1'
+        Check ((Registration).StartMode -eq 'Disabled' -and (Registration).State -eq 'Stopped') 'disabled repair needs neither start nor stop access'
+    } finally { $null = NativeSC @('sdset', $name, $sddl) }
     $disabled = Registration
     Check ($disabled.StartMode -eq 'Disabled' -and $disabled.State -eq 'Stopped' -and
         [IO.File]::ReadAllText($json) -ceq $config) 'repair preserves disabled state and edited configuration even with opt-in switch'
@@ -248,6 +284,14 @@ try {
     Run $Setup '/COORDINATOR=1'
     Run $uninstaller
     Check (!(Registration) -and !(Test-Path $exe) -and !(Test-Path $json) -and !(Test-Path $uninstaller)) 'standard uninstall removes active service and fixed-path payload'
+    Run $Setup '/COORDINATOR=1'
+    Stop-Service $name
+    $sddl = (NativeSC @('sdshow', $name) | Where-Object { $_ -match '^D:' }).Trim()
+    $null = NativeSC @('sdset', $name, $sddl.Insert(2, '(D;;WP;;;BA)'))
+    try {
+        Run $uninstaller
+        Check (!(Registration) -and !(Test-Path $exe)) 'stopped registration with DELETE granted can be removed without STOP'
+    } finally { if (Registration) { $null = NativeSC @('sdset', $name, $sddl) } }
 } finally {
     if (Registration) {
         Stop-Service $name -ErrorAction SilentlyContinue

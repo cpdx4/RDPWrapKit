@@ -142,14 +142,15 @@ var
   Code: Integer;
 begin
   CoordinatorPreflight('-RootOnly');
-  // OPEN_ALWAYS without sharing. A crashed installer releases the handle and
-  // the delete-on-close file automatically. Existing empty files also work.
+  // Only our newly created file is eligible for automatic cleanup on exit.
   CoordinatorLock := CoordinatorCreateFile(ExpandConstant('{commonpf64}\RDPWrapKitLaunchCoordinator.lock'),
-    $10000, 0, 0, 4, $04200000, 0); // DELETE, DELETE_ON_CLOSE | OPEN_REPARSE_POINT
+    $10000, 0, 0, 1, $04200000, 0); // CREATE_NEW, DELETE_ON_CLOSE | OPEN_REPARSE_POINT
   if CoordinatorLock = THandle(-1) then
   begin
     Code := DLLGetLastError;
-    if (Code = 32) or (Code = 5) then RaiseException('Another coordinator setup or removal may be active. Retry after it exits. ' + SysErrorMessage(Code));
+    if (Code = 80) or (Code = 183) or (Code = 32) or (Code = 5) then
+      RaiseException('Another coordinator operation or an existing lock file prevents setup. ' +
+        'After active installers exit, inspect ' + ExpandConstant('{commonpf64}\RDPWrapKitLaunchCoordinator.lock') + '. ' + SysErrorMessage(Code));
     CoordinatorNativeError('Acquire coordinator installation lock', Code);
   end;
 end;
@@ -203,9 +204,10 @@ begin
     '. Last service state: ' + Service.State);
 end;
 
-procedure StopCoordinator(Handle: THandle; const Service: Variant);
+// The caller retains its validated query handle throughout this transition.
+procedure StopCoordinator(const Service: Variant);
 var
-  Process: THandle;
+  Process, Control: THandle;
   Code: Integer;
   Status: TCoordinatorStatus;
 begin
@@ -222,7 +224,15 @@ begin
   end;
   try
     if Service.State <> 'Stop Pending' then
-      if not CoordinatorStopService(Handle, 1, Status) then CoordinatorNativeError('Stop coordinator', DLLGetLastError);
+    begin
+      Control := CoordinatorHandle($20);
+      if Control = 0 then RaiseException('Cannot stop missing ' + CoordinatorName);
+      try
+        if not CoordinatorStopService(Control, 1, Status) then CoordinatorNativeError('Stop coordinator', DLLGetLastError);
+      finally
+        CoordinatorCloseService(Control);
+      end;
+    end;
     WaitForCoordinator('Stopped');
     if Process <> 0 then
       if CoordinatorWaitProcess(Process, 30000) <> 0 then
@@ -259,13 +269,13 @@ begin
   if not FileExists(Image) and not FileExists(Config) and
      not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\' + CoordinatorName) then exit;
   CoordinatorPreflight('');
-  Handle := CoordinatorHandle($10024); // DELETE | STOP | QUERY_STATUS
+  Handle := CoordinatorHandle($10004); // DELETE | QUERY_STATUS
   if Handle <> 0 then
   begin
     try
       Service := OwnedCoordinator;
       if VarIsEmpty(Service) then RaiseException('Cannot verify registration for ' + CoordinatorName);
-      StopCoordinator(Handle, Service);
+      StopCoordinator(Service);
       if not CoordinatorDeleteService(Handle) then CoordinatorNativeError('Delete coordinator service', DLLGetLastError);
     finally
       CoordinatorCloseService(Handle);
@@ -282,17 +292,17 @@ end;
 procedure StartCoordinator(AllowCreate: Boolean);
 var
   Service: Variant;
-  Handle: THandle;
+  Handle, Control: THandle;
 begin
   CoordinatorPreflight('');
-  Handle := CoordinatorHandle($14); // START | QUERY_STATUS
+  Handle := CoordinatorHandle(4); // QUERY_STATUS pins the validated registration
   if Handle = 0 then
   begin
     if not AllowCreate then RaiseException('The coordinator registration disappeared during repair. Rerun Setup with /COORDINATOR=1 to opt in.');
     RunCoordinatorSC('create ' + CoordinatorName +
       ' type= own start= auto obj= "NT AUTHORITY\LocalService" binPath= "\"' +
       ExpandConstant(CoordinatorExe) + '\" service"');
-    Handle := CoordinatorHandle($14);
+    Handle := CoordinatorHandle(4);
     if Handle = 0 then RaiseException('Cannot find newly registered ' + CoordinatorName);
   end;
   try
@@ -300,7 +310,13 @@ begin
     Service := OwnedCoordinator;
     if VarIsEmpty(Service) then RaiseException('Cannot verify registration for ' + CoordinatorName);
     if (Service.StartMode = 'Disabled') or (Service.State = 'Running') then exit;
-    if not CoordinatorStartService(Handle, 0, 0) then CoordinatorNativeError('Start coordinator', DLLGetLastError);
+    Control := CoordinatorHandle($10);
+    if Control = 0 then RaiseException('Cannot start missing ' + CoordinatorName);
+    try
+      if not CoordinatorStartService(Control, 0, 0) then CoordinatorNativeError('Start coordinator', DLLGetLastError);
+    finally
+      CoordinatorCloseService(Control);
+    end;
     WaitForCoordinator('Running');
   finally
     CoordinatorCloseService(Handle);
@@ -332,7 +348,7 @@ begin
       begin
         LockCoordinator;
         CoordinatorPreflight('');
-        Handle := CoordinatorHandle($24); // STOP | QUERY_STATUS
+        Handle := CoordinatorHandle(4); // QUERY_STATUS
         CoordinatorCreate := (Handle = 0) and (ExpandConstant('{param:COORDINATOR|0}') = '1');
         CoordinatorEnabled := (Handle <> 0) or CoordinatorCreate;
         if Handle <> 0 then
@@ -340,7 +356,7 @@ begin
             Service := OwnedCoordinator;
             if VarIsEmpty(Service) then RaiseException('Cannot verify registration for ' + CoordinatorName);
             CoordinatorRestoreRunning := Service.State = 'Running';
-            StopCoordinator(Handle, Service);
+            StopCoordinator(Service);
           finally
             CoordinatorCloseService(Handle);
           end;
