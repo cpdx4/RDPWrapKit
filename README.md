@@ -63,6 +63,8 @@ Run setup and choose **Typical Setup** for new installs.
 
 Open the new desktop RDP shortcut to begin using RDP.
 
+At RDP sign-in and reconnect, Setup's session task turns off Windows client-area and minimize/maximize animations for that desktop. See [session optimization and opt-out](docs/rdp-session-optimization.md).
+
 > Re-run Setup if you need to make changes to your shortcuts.
 
 ---
