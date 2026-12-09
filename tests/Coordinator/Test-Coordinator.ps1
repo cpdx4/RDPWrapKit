@@ -23,7 +23,14 @@ function Open-LauncherShortcut($link) {
     [Diagnostics.Process]::Start($start)
 }
 
-function Assert-ShortcutError($link, $expected) {
+function Assert-Diagnostic([string] $message, [string[]] $expected, [string] $description) {
+    foreach ($fragment in $expected) {
+        if (!$message.Contains($fragment)) { throw "$description expected '$fragment'. Actual message: $message" }
+    }
+    Write-Host "PASS $description. $message"
+}
+
+function Assert-ShortcutError($link, [string[]] $expected) {
     $process = Open-LauncherShortcut $link
     try {
         # Keep the handle valid after the dialog closes so the exit code stays available.
@@ -35,11 +42,12 @@ function Assert-ShortcutError($link, $expected) {
             $dialog = [LauncherDialog]::Find($process.Id)
             if ($dialog -ne [IntPtr]::Zero) {
                 $message = [LauncherDialog]::Text($dialog)
-                if ($message.Contains($expected)) { break }
+                if ($message) { break }
             }
             Start-Sleep -Milliseconds 100
         } while ([DateTime]::UtcNow -lt $deadline)
-        Assert ($dialog -ne [IntPtr]::Zero -and $message.Contains($expected)) "desktop shortcut displays '$expected'"
+        if ($dialog -eq [IntPtr]::Zero) { throw "No visible error dialog for launcher $($process.Id) from $link" }
+        Assert-Diagnostic $message $expected 'desktop shortcut displays the launch diagnostic'
         Assert ([LauncherDialog]::Dismiss($dialog, $process.Id)) "posted close to launcher $($process.Id)'s verified error dialog"
         Assert ($process.WaitForExit(10000)) "launcher $($process.Id) exited after closing its dialog"
         $code = [LauncherDialog]::ExitCode($handle)
@@ -141,6 +149,7 @@ public static class LauncherDialog {
     static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string title);
     [DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     static extern IntPtr SendMessage(IntPtr window, uint msg, IntPtr length, StringBuilder buffer);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint msg, IntPtr w, IntPtr l);
@@ -149,7 +158,7 @@ public static class LauncherDialog {
         IntPtr dialog = IntPtr.Zero;
         int owner;
         while ((dialog = FindWindowEx(IntPtr.Zero, dialog, "#32770", "RDPWrapKit launch coordinator")) != IntPtr.Zero)
-            if (GetWindowThreadProcessId(dialog, out owner) != 0 && owner == pid) return dialog;
+            if (GetWindowThreadProcessId(dialog, out owner) != 0 && owner == pid && IsWindowVisible(dialog)) return dialog;
         return IntPtr.Zero;
     }
     public static string Text(IntPtr dialog) {
@@ -243,10 +252,15 @@ public static class LauncherDialog {
     if ($interactive) {
         Set-Service $name -StartupType Disabled
         Assert-ShortcutError $outerLink "Check that $name is running"
-        $missing = "$work\missing target.exe"
-        $outer.Arguments = 'launch --show-errors -- "' + $missing + '"'
-        $outer.Save()
-        Assert-ShortcutError $outerLink "Target file is missing or inaccessible: $missing"
+        $missingLeaf = "missing target $PID.exe"
+        $missing = Join-Path $work $missingLeaf
+        $missingDiagnostic = @('Target file is missing or inaccessible: ', $missingLeaf)
+        $missingLink = "$work\launch missing target.lnk"
+        $missingShortcut = $shell.CreateShortcut($missingLink)
+        $missingShortcut.TargetPath = $exe
+        $missingShortcut.Arguments = 'launch --show-errors -- "' + $missing + '"'
+        $missingShortcut.Save()
+        Assert-ShortcutError $missingLink $missingDiagnostic
         $start = New-Object Diagnostics.ProcessStartInfo -Property @{
             FileName = $exe; Arguments = ('launch -- "{0}"' -f $missing)
             UseShellExecute = $false; RedirectStandardError = $true
@@ -255,7 +269,8 @@ public static class LauncherDialog {
         try {
             Assert ($scriptLaunch.WaitForExit(10000)) 'default scripted launch exits unattended'
             $code = $scriptLaunch.ExitCode
-            Assert ($code -eq 1 -and $scriptLaunch.StandardError.ReadToEnd().Contains($missing)) "default scripted launch returns 1 and reports missing target on stderr (observed $code)"
+            Assert ($code -eq 1) "default scripted launch returns exit code 1 (observed $code)"
+            Assert-Diagnostic $scriptLaunch.StandardError.ReadToEnd() $missingDiagnostic 'default scripted launch reports the missing target on stderr'
         } finally {
             if (!$scriptLaunch.HasExited) { $scriptLaunch.Kill() }
             $scriptLaunch.Dispose()
