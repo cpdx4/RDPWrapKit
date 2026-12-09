@@ -18,6 +18,28 @@ function Assert($condition, $description) {
     Write-Host "PASS $description"
 }
 
+function Assert-ShortcutError($link, $expected) {
+    $process = Start-Process -FilePath $link -PassThru
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        do {
+            if ($process.HasExited) { throw "Launcher exited before showing the error for $link" }
+            $dialog = [LauncherDialog]::Find($process.Id)
+            if ($dialog -ne [IntPtr]::Zero) {
+                $message = [LauncherDialog]::Text($dialog)
+                if ($message.Contains($expected)) { break }
+            }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        Assert ($dialog -ne [IntPtr]::Zero -and $message.Contains($expected)) "desktop shortcut displays '$expected'"
+        Assert ([LauncherDialog]::Dismiss($dialog, $process.Id) -and $process.WaitForExit(10000) -and
+            $process.ExitCode -eq 1) 'dismissing this launcher dialog returns failure'
+    } finally {
+        if (!$process.HasExited) { $process.Kill() }
+        $process.Dispose()
+    }
+}
+
 try {
     $null = New-Item -ItemType Directory -Path $install, $work
     $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -90,6 +112,23 @@ try {
         $record = Get-Content "$work\shortcut.txt"
         Write-Host "Shortcut configured directory '$work'; recorded '$($record[2])'; argument '$($record[3])'."
         Assert ((Test-Path -LiteralPath (Join-Path $record[2] 'configured.lnk')) -and $record[3] -eq 'linked') 'shortcut preserves configured directory and arguments'
+        Remove-Item "$work\shortcut.txt"
+        $outerLink = "$work\launch configured.lnk"
+        $outer = $shell.CreateShortcut($outerLink)
+        $outer.TargetPath = $exe
+        $outer.Arguments = 'launch --show-errors -- "' + "$work\configured.lnk" + '"'
+        $outer.Save()
+        $launcher = Start-Process -FilePath $outerLink -PassThru
+        try {
+            Assert ($launcher.WaitForExit(45000) -and $launcher.ExitCode -eq 0) 'Windows shell opens the outer launcher shortcut'
+        } finally {
+            if (!$launcher.HasExited) { $launcher.Kill() }
+            $launcher.Dispose()
+        }
+        for ($i = 0; $i -lt 50 -and !(Test-Path "$work\shortcut.txt"); $i++) { Start-Sleep -Milliseconds 100 }
+        $record = Get-Content "$work\shortcut.txt"
+        Assert ($record[0] -eq $userSid -and $record[1] -eq (Get-Process -Id $PID).SessionId -and
+            (Test-Path -LiteralPath (Join-Path $record[2] 'configured.lnk')) -and $record[3] -eq 'linked') 'outer desktop shortcut dispatches the configured target in the caller session'
         Start-Sleep -Seconds 5
 
         $batch = Join-Path $work 'start.cmd'
@@ -135,6 +174,61 @@ try {
 
     Stop-Service $name
     Assert ((Get-Service $name).Status -eq 'Stopped') 'real service stop'
+    if ($interactive) {
+        Set-Service $name -StartupType Disabled
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LauncherDialog {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string title);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr SendMessage(IntPtr window, uint msg, IntPtr length, StringBuilder buffer);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint msg, IntPtr w, IntPtr l);
+    public static IntPtr Find(int pid) {
+        IntPtr dialog = IntPtr.Zero;
+        int owner;
+        while ((dialog = FindWindowEx(IntPtr.Zero, dialog, "#32770", "RDPWrapKit launch coordinator")) != IntPtr.Zero)
+            if (GetWindowThreadProcessId(dialog, out owner) != 0 && owner == pid) return dialog;
+        return IntPtr.Zero;
+    }
+    public static string Text(IntPtr dialog) {
+        IntPtr label = IntPtr.Zero;
+        var result = new StringBuilder();
+        while ((label = FindWindowEx(dialog, label, "Static", null)) != IntPtr.Zero) {
+            var text = new StringBuilder(4096);
+            SendMessage(label, 0x000D, (IntPtr)text.Capacity, text);
+            result.Append(text);
+        }
+        return result.ToString();
+    }
+    public static bool Dismiss(IntPtr dialog, int pid) {
+        int owner;
+        IntPtr ok = GetDlgItem(dialog, 1);
+        return ok != IntPtr.Zero && GetWindowThreadProcessId(dialog, out owner) != 0 && owner == pid &&
+            PostMessage(dialog, 0x0111, (IntPtr)1, ok);
+    }
+}
+'@
+        Assert-ShortcutError $outerLink "Check that $name is running"
+        $missing = "$work\missing target.exe"
+        $outer.Arguments = 'launch --show-errors -- "' + $missing + '"'
+        $outer.Save()
+        Assert-ShortcutError $outerLink "Target file is missing or inaccessible: $missing"
+        $stderr = "$work\launcher.stderr"
+        $scriptLaunch = Start-Process $exe -ArgumentList ('launch -- "{0}"' -f $missing) -PassThru -RedirectStandardError $stderr
+        try {
+            Assert ($scriptLaunch.WaitForExit(10000) -and $scriptLaunch.ExitCode -eq 1 -and
+                [IO.File]::ReadAllText($stderr).Contains($missing)) 'default scripted launch reports failure on stderr and exits unattended'
+        } finally {
+            if (!$scriptLaunch.HasExited) { $scriptLaunch.Kill() }
+            $scriptLaunch.Dispose()
+        }
+    }
 } finally {
     if ($scheduled) { Unregister-ScheduledTask $testTask -Confirm:$false }
     if ($created) {

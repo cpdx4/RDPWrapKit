@@ -63,7 +63,7 @@ namespace RdpWrapKit.Coordinator
 
         internal static void VerifyLocalFile(string path)
         {
-            if (!File.Exists(path)) throw new FileNotFoundException("Target file is missing or inaccessible.", path);
+            if (!File.Exists(path)) throw new FileNotFoundException("Target file is missing or inaccessible: " + path, path);
             using (var file = CreateFile(path, 0, 7, IntPtr.Zero, 3, 0, IntPtr.Zero))
             {
                 if (file.IsInvalid) throw new Win32Exception();
@@ -89,13 +89,24 @@ namespace RdpWrapKit.Coordinator
 
     internal static class Program
     {
-        const string Help = "Coordinator.exe status\nCoordinator.exe launch -- <absolute-local-file> [exe arguments...]\n" +
+        const string Help = "Coordinator.exe status\nCoordinator.exe launch [--show-errors] -- <absolute-local-file> [exe arguments...]\n" +
+            "Use --show-errors in desktop shortcuts to keep launch errors visible until dismissed.\n" +
             "A coordinated launch waits up to 30 minutes. Press Ctrl+C to cancel. Shell acceptance does not confirm macro initialization or completion.";
         static readonly ManualResetEvent cancelled = new ManualResetEvent(false);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        static extern int MessageBoxW(IntPtr owner, string text, string caption, uint type);
+
+        static void ReportError(string text, bool showErrors)
+        {
+            Console.Error.WriteLine(text);
+            if (showErrors) MessageBoxW(IntPtr.Zero, text, "RDPWrapKit launch coordinator", 0x10); // MB_OK | MB_ICONERROR
+        }
 
         [STAThread]
         public static int Main(string[] args)
         {
+            bool showErrors = args.Length >= 2 && args[0] == "launch" && args[1] == "--show-errors";
             try
             {
                 if (args.Length == 1 && (args[0] == "--help" || args[0] == "/?")) { Console.WriteLine(Help); return 0; }
@@ -115,17 +126,23 @@ namespace RdpWrapKit.Coordinator
                     }
                     return 0;
                 }
-                if (args.Length < 3 || args[0] != "launch" || args[1] != "--") { Console.Error.WriteLine(Help); return 2; }
-                var target = Target.Validate(args[2], args.Skip(3).ToArray());
+                int separator = showErrors ? 2 : 1;
+                if (args.Length < separator + 2 || args[0] != "launch" || args[separator] != "--")
+                {
+                    ReportError(Help, showErrors);
+                    return 2;
+                }
+                var target = Target.Validate(args[separator + 1], args.Skip(separator + 2).ToArray());
                 Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e) { e.Cancel = true; cancelled.Set(); };
                 Launch(target);
                 return 0;
             }
             catch (Exception e)
             {
-                Console.Error.WriteLine(e.Message);
+                string message = e.Message;
                 if (args.Length > 0 && args[0] == "launch")
-                    Console.Error.WriteLine("Launch ended. Shell acceptance does not confirm macro startup. Check the target before trying again.");
+                    message += Environment.NewLine + "Launch ended. Shell acceptance does not confirm macro startup. Check the target before trying again.";
+                ReportError(message, showErrors);
                 return 1;
             }
         }

@@ -455,6 +455,12 @@ foreach ($path in $paths | Select-Object -Unique) {
     else { Check-Permissions $path 1 0x500D0156 } # file/dir writes, delete, change ACL/owner, generic write/all
 }
 if ($RootOnly) { return }
+# The CLR reads this optional file before service code runs. Setup ships none.
+$sidecar = "$Image.config"
+try {
+    $null = [IO.File]::GetAttributes($sidecar)
+    throw "Unapproved CLR configuration at $sidecar. Move it out of the coordinator directory before retrying."
+} catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { }
 Check-Permissions $ServiceName 2 0x500D0002 # service change-config, delete, change ACL/owner, generic write/all
 Check-Permissions "MACHINE\SYSTEM\CurrentControlSet\Services\$ServiceName" 4 0x500D0026 # set value, create subkey/link, delete, ACL/owner, generic write/all
 

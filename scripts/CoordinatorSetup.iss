@@ -26,11 +26,25 @@ function CoordinatorCloseProcess(Process: THandle): Boolean;
 function CoordinatorCreateFile(Name: string; Access, Share: Cardinal; SA: THandle;
   Mode, Flags: Cardinal; Template: THandle): THandle; external 'CreateFileW@kernel32.dll stdcall';
 function CoordinatorDeleteFile(Name: string): Boolean; external 'DeleteFileW@kernel32.dll stdcall';
+function CoordinatorGetAttributes(Name: string): Cardinal; external 'GetFileAttributesW@kernel32.dll stdcall';
 
 type
+  TCoordinatorFileInfo = record // BY_HANDLE_FILE_INFORMATION
+    Attributes: Cardinal;
+    Times: array[0..5] of Cardinal;
+    Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow: Cardinal;
+  end;
+  TCoordinatorBasicInfo = record // FILE_BASIC_INFO
+    Creation, Access, WriteTime, Change: Int64;
+    Attributes, Padding: Cardinal;
+  end;
   TCoordinatorStatus = record
     ServiceType, State, Controls, Win32Code, SpecificCode, Checkpoint, WaitHint: Cardinal;
   end;
+function CoordinatorFileInfo(FileHandle: THandle; var Info: TCoordinatorFileInfo): Boolean;
+  external 'GetFileInformationByHandle@kernel32.dll stdcall';
+function CoordinatorSetBasicInfo(FileHandle: THandle; InfoClass: Integer; var Info: TCoordinatorBasicInfo; Size: Cardinal): Boolean;
+  external 'SetFileInformationByHandle@kernel32.dll stdcall';
 function CoordinatorSCM(Machine, Database: THandle; Rights: Cardinal): THandle;
   external 'OpenSCManagerW@advapi32.dll stdcall';
 function CoordinatorOpenService(Manager: THandle; Name: string; Rights: Cardinal): THandle;
@@ -242,14 +256,78 @@ begin
   end;
 end;
 
+// Before stopping the service, check whether a read-only payload can be handled
+// without changing another hard link. Recheck on the handle used to clear the bit.
+function PrepareCoordinatorDelete(const Path: string; ClearReadOnly: Boolean): Integer;
+var
+  Attributes, Access, Share: Cardinal;
+  FileHandle: THandle;
+  Info: TCoordinatorFileInfo;
+  Basic: TCoordinatorBasicInfo;
+begin
+  Result := 0;
+  Attributes := CoordinatorGetAttributes(Path);
+  if Attributes = $FFFFFFFF then
+  begin
+    Result := DLLGetLastError;
+    if (Result = 2) or (Result = 3) then Result := 0;
+    exit;
+  end;
+  if (Attributes and 1) = 0 then exit;
+  Access := $80; // FILE_READ_ATTRIBUTES
+  Share := 7;
+  if ClearReadOnly then
+  begin
+    Access := Access or $100; // FILE_WRITE_ATTRIBUTES
+    Share := 3; // exclude delete/rename while changing attributes
+  end;
+  FileHandle := CoordinatorCreateFile(Path, Access, Share, 0, 3, $00200000, 0);
+  if FileHandle = THandle(-1) then
+  begin
+    Result := DLLGetLastError;
+    exit;
+  end;
+  try
+    if not CoordinatorFileInfo(FileHandle, Info) then
+    begin
+      Result := DLLGetLastError;
+      exit;
+    end;
+    if (Info.Attributes and 1) = 0 then exit;
+    if (Info.Attributes and $410) <> 0 then RaiseException('Expected a regular coordinator file at ' + Path);
+    if Info.Links <> 1 then
+      RaiseException('Cannot clear read-only on ' + Path + ' with an unverified or additional hard link. Inspect its links before retrying.');
+    if ClearReadOnly then
+    begin
+      Basic.Attributes := Info.Attributes and (not Cardinal(1));
+      if Basic.Attributes = 0 then Basic.Attributes := $80; // FILE_ATTRIBUTE_NORMAL
+      if not CoordinatorSetBasicInfo(FileHandle, 0, Basic, SizeOf(Basic)) then Result := DLLGetLastError;
+    end;
+  finally
+    CoordinatorCloseProcess(FileHandle);
+  end;
+end;
+
+procedure CheckCoordinatorDeletion(const Path: string);
+var
+  Code: Integer;
+begin
+  Code := PrepareCoordinatorDelete(Path, False);
+  if Code <> 0 then CoordinatorNativeError('Check read-only payload ' + Path, Code);
+end;
+
 procedure DeleteCoordinatorPayload(const Path: string);
 var
   I, Code: Integer;
 begin
   for I := 0 to 60 do
   begin
-    if CoordinatorDeleteFile(Path) then exit;
-    Code := DLLGetLastError;
+    Code := PrepareCoordinatorDelete(Path, True);
+    if Code = 0 then
+    begin
+      if CoordinatorDeleteFile(Path) then exit;
+      Code := DLLGetLastError;
+    end;
     if (Code = 2) or (Code = 3) then exit;
     if (Code <> 5) and (Code <> 32) and (Code <> 33) then break;
     Sleep(250);
@@ -269,6 +347,8 @@ begin
   if not FileExists(Image) and not FileExists(Config) and
      not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\' + CoordinatorName) then exit;
   CoordinatorPreflight('');
+  CheckCoordinatorDeletion(Image);
+  CheckCoordinatorDeletion(Config);
   Handle := CoordinatorHandle($10004); // DELETE | QUERY_STATUS
   if Handle <> 0 then
   begin

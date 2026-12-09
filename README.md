@@ -72,7 +72,7 @@ Open the new desktop RDP shortcut to begin using RDP.
 To space out application launches across local RDP accounts, run `RDPWrapKit-Setup.exe /COORDINATOR=1` and choose **Install**. In each account, create a Windows shortcut with a target like this (adjust both paths for your machine):
 
 ```text
-"C:\Program Files\RDPWrapKit\Coordinator\Coordinator.exe" launch -- "C:\Macros\Start Natro.lnk"
+"C:\Program Files\RDPWrapKit\Coordinator\Coordinator.exe" launch --show-errors -- "C:\Macros\Start Natro.lnk"
 ```
 
 The launcher waits for host CPU and memory headroom, then opens the selected target in that user's session. Keep the original shortcut for direct launches. Opening a macro's GUI this way queues its opening only. Pressing Start later, automatic game restarts and direct launches bypass the queue. See the [operator guide](docs/launch-coordinator.md#operator-guide) for setup, status, configuration and removal.
@@ -104,6 +104,6 @@ Install [Inno Setup](https://github.com/jrsoftware/issrc/releases) and download 
 
 **02 — Build the installer**
 
-Run `build.bat` from a Windows Command Prompt. It builds the helper and coordinator with the .NET Framework compiler, packages the default coordinator configuration and compiles the installer with Inno Setup.
+Run `build.bat` from a Windows Command Prompt. Building and running the coordinator requires .NET Framework 4.5 or later. The build compiles the helper and coordinator, packages the default coordinator configuration and compiles the installer with Inno Setup.
 
 > The generated installer will appear in the `output/` folder.

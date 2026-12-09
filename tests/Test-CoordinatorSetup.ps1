@@ -294,12 +294,33 @@ try {
         }
         $null = NativeSC @('delete', $name)
     }
+    $sidecar = "$exe.config"
+    [IO.File]::WriteAllText($sidecar, '<configuration/>')
+    try {
+        $log = Run $Setup '/COORDINATOR=1' -Failure
+        Check ($log.Contains($sidecar) -and !(Registration) -and (Get-FileHash $exe).Hash -eq $hash) 'first opt-in refuses an unapproved CLR sidecar even with inherited protected permissions'
+    } finally { Remove-Item -LiteralPath $sidecar }
     Run $Setup '/COORDINATOR=1'
     $owned = Registration
     Check ($owned.StartName -eq 'NT AUTHORITY\LocalService' -and $owned.PathName -ceq $command -and
         $owned.ServiceType -eq 'Own Process' -and $owned.StartMode -eq 'Auto' -and $owned.State -eq 'Running') 'explicit opt-in starts a real own-process LocalService registration'
     # Exercise an untrusted write grant without assigning any real account a new right.
     $untrusted = [Security.Principal.SecurityIdentifier]'S-1-5-21-42424242-31415926-27182818-998877'
+    [IO.File]::WriteAllText($sidecar, '<configuration/>')
+    try {
+        $acl = Get-Acl $sidecar
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($untrusted, 'Modify', 'Allow')))
+        Set-Acl $sidecar $acl
+        foreach ($action in 'repair', 'wizard', 'standard') {
+            $log = switch ($action) {
+                repair   { Run $Setup '/COORDINATOR=1' -Failure }
+                wizard   { Run $Setup '/Mode=3' -Failure }
+                standard { Run $uninstaller -Failure }
+            }
+            Check ($log.Contains($sidecar) -and (Registration).ProcessId -eq $owned.ProcessId -and
+                [IO.File]::ReadAllText($sidecar) -ceq '<configuration/>') "$action rejects an independently writable CLR sidecar before stopping the service"
+        }
+    } finally { Remove-Item -LiteralPath $sidecar }
     foreach ($path in $root, $dir, $json, $exe) {
         $acl = Get-Acl $path
         $original = $acl.Sddl
@@ -388,6 +409,22 @@ try {
         }
     } finally { $null = NativeSC @('sdset', $name, $sddl) }
 
+    $alias = Join-Path $root 'independent configuration.json'
+    $null = New-Item -ItemType HardLink -Path $alias -Target $json
+    $servicePid = (Registration).ProcessId
+    try {
+        (Get-Item $json).IsReadOnly = $true
+        foreach ($action in 'wizard', 'standard') {
+            $log = if ($action -eq 'wizard') { Run $Setup '/Mode=3' -Failure } else { Run $uninstaller -Failure }
+            Check ($log -match 'hard link' -and $log.Contains($json) -and (Registration).ProcessId -eq $servicePid -and
+                (Test-Path $product) -and (Test-Path $exe) -and (Get-Item $alias).IsReadOnly -and
+                [IO.File]::ReadAllText($alias) -ceq $config) "$action preserves the running service and unowned read-only hard link"
+        }
+    } finally {
+        (Get-Item $alias).IsReadOnly = $false
+        Remove-Item -LiteralPath $alias
+    }
+
     [IO.File]::WriteAllText($json, $config.Replace('"startupSpacingSeconds":4','"startupSpacingSeconds":3600'))
     Restart-Service $name
     $target = Join-Path $app 'pending.cmd'
@@ -400,6 +437,7 @@ try {
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     Check ([bool]($status -match 'queue depth 1\b')) 'interactive launcher is queued before removal'
+    (Get-Item $json).IsReadOnly = $true
     $lease = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
     try {
         $remove = Start-Process $Setup -ArgumentList ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /Mode=3 /DIR="{0}"' -f $app) -PassThru
@@ -409,10 +447,12 @@ try {
     } finally { $lease.Dispose() }
     Check ($remove.WaitForExit(60000) -and $remove.ExitCode -eq 0 -and $client.WaitForExit(10000) -and
         $client.ExitCode -ne 0 -and !(Test-Path "$app\dispatched")) 'queued client exits without dispatch and removal completes after the lock clears'
-    Check (!(Registration) -and !(Test-Path $exe) -and !(Test-Path $json) -and !(Test-Path $product)) 'wizard removes active service and fixed-path payload after a custom DIR install'
+    Check (!(Registration) -and !(Test-Path $exe) -and !(Test-Path $json) -and !(Test-Path $product)) 'wizard removes active service and read-only configuration after a custom DIR install'
     Run $Setup '/COORDINATOR=1'
+    (Get-Item $exe).IsReadOnly = $true
+    (Get-Item $json).IsReadOnly = $true
     Run $uninstaller
-    Check (!(Registration) -and !(Test-Path $exe) -and !(Test-Path $json) -and !(Test-Path $uninstaller)) 'standard uninstall removes active service and fixed-path payload'
+    Check (!(Registration) -and !(Test-Path $exe) -and !(Test-Path $json) -and !(Test-Path $uninstaller)) 'standard uninstall removes active service, read-only image and read-only configuration'
     Run $Setup '/COORDINATOR=1'
     Stop-Service $name
     $sddl = (NativeSC @('sdshow', $name) | Where-Object { $_ -match '^D:' }).Trim()

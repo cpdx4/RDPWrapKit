@@ -20,10 +20,10 @@ $launcher = Join-Path $directory 'Coordinator.exe'
 Replace the sample target with an existing absolute local file. To save a launcher shortcut, choose **New → Shortcut** on the desktop and enter the following target, substituting your actual paths. An existing application shortcut retains its own arguments and working directory. Use the existing normal shortcut whenever you want a direct launch.
 
 ```text
-"C:\Program Files\RDPWrapKit\Coordinator\Coordinator.exe" launch -- "C:\Macros\Start Natro.lnk"
+"C:\Program Files\RDPWrapKit\Coordinator\Coordinator.exe" launch --show-errors -- "C:\Macros\Start Natro.lnk"
 ```
 
-The launcher prints its queue position and reason while waiting. Ctrl+C cancels the wait. Shell acceptance means Windows accepted one dispatch request. Confirm in the application that the macro started. The coordinator cannot observe later starts inside the GUI. Direct game launches and a macro's internal restarts bypass CPU/RAM admission.
+The launcher prints its queue position and reason while waiting. Ctrl+C cancels the wait. With `--show-errors`, a launch error stays on the desktop until you dismiss it. Scripts can omit the flag to receive errors on stderr and a nonzero exit code without waiting for a click. Shell acceptance means Windows accepted one dispatch request. Confirm in the application that the macro started. The coordinator cannot observe later starts inside the GUI. Direct game launches and a macro's internal restarts bypass CPU/RAM admission.
 
 ### Configure, disable or restore the service
 
@@ -64,9 +64,11 @@ Start-Service -Name $service
 
 Repair with **Install** preserves the configuration and service startup type, including Disabled. Setup verifies the destination directories before inspecting their contents. It stops at a redirected directory or if an existing payload, its directory or the service definition grants untrusted write access. Restore a protected local directory and trusted permissions, then rerun Setup. Both the wizard's **Uninstall** action and Windows' standard RDPWrapKit uninstaller remove the owned service and its fixed-path files. Save a copy of the configuration before uninstalling if you want to reuse it.
 
+If Setup reports an unexpected `Coordinator.exe.config`, move that file out of the coordinator directory before retrying. This release ships no CLR configuration file. Both uninstallers can remove a read-only coordinator executable or JSON configuration. If a read-only file has another hard link, uninstall stops before removing the service so you can inspect the links and preserve the shared file.
+
 Setup checks other service and driver images against the coordinator using system-wide drive mappings and local volume and share information. It reads each file or directory through an open handle and checks a link's target before following it. An unavailable system drive, an unsupported device or relative link, an ambiguous hostname, or a possible future short name can prevent verification. Setup names the registration and stops before changing the payload. Inspect its image path and configure an absolute, system-visible location before retrying.
 
-The installer preflight requires Windows PowerShell 3.0 or later with CIM cmdlets and .NET Framework 4 or later. The automated installer suite runs on Windows Server 2022. Stock Windows 7 installations have not been tested.
+Building and running the coordinator service and launcher requires .NET Framework 4.5 or later. The build uses the Framework C# 5 compiler. The installer preflight requires Windows PowerShell 3.0 or later with CIM cmdlets and .NET Framework 4 or later. The automated installer suite runs on Windows Server 2022. Stock Windows 7 installations have not been tested.
 
 ## Purpose and boundaries
 
@@ -103,7 +105,7 @@ Client cancellation, timeout and lost connections remove pending tickets. Grants
 
 `Coordinator.exe status` reports shared telemetry and service health without changing applications.
 
-`Coordinator.exe launch -- <absolute-local-target> [arguments...]` waits for a permit and dispatches the requested executable, `.bat`, `.cmd`, `.lnk` or associated `.ahk` from the caller's existing token and session. Extra arguments are supported only for executable targets using standard Windows argv parsing; preserve empty arguments, spaces, quotes and trailing backslashes. Reject extra arguments to shell/batch/association targets before enqueue because their interpreters can expand or discard them. For a normal target use its containing directory; preserve a shortcut's preconfigured arguments, working directory and normal shell behavior. Users needing arguments for a batch/association target can use a preconfigured shortcut.
+`Coordinator.exe launch [--show-errors] -- <absolute-local-target> [arguments...]` waits for a permit and dispatches the requested executable, `.bat`, `.cmd`, `.lnk` or associated `.ahk` from the caller's existing token and session. Extra arguments are supported only for executable targets using standard Windows argv parsing; preserve empty arguments, spaces, quotes and trailing backslashes. Reject extra arguments to shell/batch/association targets before enqueue because their interpreters can expand or discard them. For a normal target use its containing directory; preserve a shortcut's preconfigured arguments, working directory and normal shell behavior. Users needing arguments for a batch/association target can use a preconfigured shortcut.
 
 Do not add a `runas` verb or request elevation. If the target itself requests elevation through its existing manifest or shortcut, Windows controls that elevation and the resulting child identity. The coordinator does not promise that an elevated child retains the launcher's token. Report cancellation/failure without retrying. Target dispatch must never come from the service account.
 
