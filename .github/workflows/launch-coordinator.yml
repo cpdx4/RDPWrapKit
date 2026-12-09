@@ -11,6 +11,7 @@ on:
       - 'RDPWrapKit.iss'
       - 'build.bat'
       - 'scripts/CoordinatorSetup.iss'
+      - 'scripts/ManageCoordinator.ps1'
       - 'tests/CoordinatorSetup.iss'
       - 'tests/Test-CoordinatorSetup.ps1'
       - '.github/workflows/launch-coordinator.yml'

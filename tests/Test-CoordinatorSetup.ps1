@@ -95,6 +95,29 @@ try {
 
     [IO.File]::WriteAllText($exe, 'distinct payload used by foreign registration')
     $hash = (Get-FileHash $exe).Hash
+    $aliasDir = Join-Path $root 'aliased directory'
+    $null = New-Item -ItemType Junction -Path $aliasDir -Target $dir
+    try {
+        Move-Item $exe "$exe.saved"
+        (New-Service -Name $otherName -BinaryPathName ('"{0}\.\Coordinator.exe" service' -f $aliasDir) -StartupType Manual).Dispose()
+        try {
+            $log = Run $Setup -Failure
+            Check ($log -match 'foreign service' -and !(Test-Path $exe)) 'a foreign alias of a missing destination refuses first copy'
+            Move-Item "$exe.saved" $exe
+            $log = Run $Setup '/Mode=3' -Failure
+            Check ($log -match 'foreign service' -and (Get-FileHash $exe).Hash -eq $hash) 'a foreign directory alias of the existing image refuses wizard removal'
+        } finally { $null = NativeSC @('delete', $otherName) }
+    } finally { [IO.Directory]::Delete($aliasDir) }
+    $hardlink = Join-Path $root 'independent-name.exe'
+    $null = New-Item -ItemType HardLink -Path $hardlink -Target $exe
+    (New-Service -Name $otherName -BinaryPathName ('"{0}" service' -f $hardlink) -StartupType Manual).Dispose()
+    try {
+        $log = Run $uninstaller -Failure
+        Check ($log -match 'foreign service' -and (Get-FileHash $exe).Hash -eq $hash) 'foreign hardlink with a different basename refuses standard removal'
+    } finally {
+        $null = NativeSC @('delete', $otherName)
+        Remove-Item $hardlink
+    }
     (New-Service -Name $otherName -BinaryPathName $command -StartupType Manual).Dispose()
     try {
         $log = Run $Setup '/COORDINATOR=1' -Failure
@@ -127,6 +150,27 @@ try {
     $owned = Registration
     Check ($owned.StartName -eq 'NT AUTHORITY\LocalService' -and $owned.PathName -ceq $command -and
         $owned.ServiceType -eq 'Own Process' -and $owned.StartMode -eq 'Auto' -and $owned.State -eq 'Running') 'explicit opt-in starts a real own-process LocalService registration'
+    # Exercise an untrusted write grant without assigning any real account a new right.
+    $untrusted = [Security.Principal.SecurityIdentifier]'S-1-5-21-42424242-31415926-27182818-998877'
+    foreach ($path in $root, $dir, $json, $exe) {
+        $acl = Get-Acl $path
+        $original = $acl.Sddl
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($untrusted, 'Modify', 'Allow')))
+        Set-Acl $path $acl
+        try {
+            $log = Run $Setup -Failure
+            Check ($log -match 'unsafe permissions' -and (Registration).ProcessId -eq $owned.ProcessId) "untrusted write grant on $path is rejected before stopping or copying"
+        } finally {
+            $acl.SetSecurityDescriptorSddlForm($original)
+            Set-Acl $path $acl
+        }
+    }
+    $sddl = (NativeSC @('sdshow', $name) | Where-Object { $_ -match '^D:' }).Trim()
+    $null = NativeSC @('sdset', $name, $sddl.Insert(2, "(A;;DC;;;$untrusted)"))
+    try {
+        $log = Run $Setup -Failure
+        Check ($log -match 'unsafe permissions' -and (Registration).ProcessId -eq $owned.ProcessId) 'untrusted service change-config grant refuses active repair'
+    } finally { $null = NativeSC @('sdset', $name, $sddl) }
     Cancel-Uninstall
     Check ((Registration).ProcessId -eq $owned.ProcessId -and (Test-Path $product) -and (Test-Path $exe)) 'declining the standard uninstall confirmation leaves the running service intact'
     foreach ($mode in 1, 2, 4, 5, 6) {
@@ -146,6 +190,20 @@ try {
     $disabled = Registration
     Check ($disabled.StartMode -eq 'Disabled' -and $disabled.State -eq 'Stopped' -and
         [IO.File]::ReadAllText($json) -ceq $config) 'repair preserves disabled state and edited configuration even with opt-in switch'
+    $barrier = Join-Path $app 'repair-barrier'
+    $repairProcess = Start-Process $Setup -ArgumentList ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="{0}" /Barrier="{1}"' -f $app,$barrier) -PassThru
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(45)
+        while (!(Test-Path "$barrier.ready") -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+        if (!(Test-Path "$barrier.ready")) { throw 'Repair did not reach its pre-copy barrier.' }
+        $log = Run $Setup @('/Mode=3', ('/DIR="{0}-other"' -f $app)) -Failure
+        $standardLog = Run $uninstaller -Failure
+        Check ($log -match 'another coordinator' -and $standardLog -match 'another coordinator' -and
+            (Registration).StartMode -eq 'Disabled' -and (Test-Path $exe)) 'wizard from another product DIR and standard uninstall cannot race repair'
+        $null = NativeSC @('delete', $name)
+    } finally { [IO.File]::WriteAllText("$barrier.continue", '') }
+    Check ($repairProcess.WaitForExit(60000) -and $repairProcess.ExitCode -ne 0 -and !(Registration)) 'switch-free repair refuses to recreate externally removed disabled registration'
+    Run $Setup '/COORDINATOR=1'
     Set-Service $name -StartupType Automatic
     [IO.File]::WriteAllText($json, '{}')
     $log = Run $Setup -Failure
@@ -160,13 +218,32 @@ try {
     try {
         foreach ($action in 'wizard', 'standard') {
             $log = if ($action -eq 'wizard') { Run $Setup '/Mode=3' -Failure } else { Run $uninstaller -Failure }
-            Check ($log -match '(?i)access is denied' -and (Registration) -and (Test-Path $product) -and
+            Check ($log -match '(?i)access is denied' -and (Registration).State -eq 'Running' -and (Test-Path $product) -and
                 (Test-Path $exe) -and (Test-Path $json)) "$action aborts on native removal failure before deleting product or payload"
         }
     } finally { $null = NativeSC @('sdset', $name, $sddl) }
 
-    Start-Service $name
-    Run $Setup '/Mode=3'
+    [IO.File]::WriteAllText($json, $config.Replace('"startupSpacingSeconds":4','"startupSpacingSeconds":3600'))
+    Restart-Service $name
+    $target = Join-Path $app 'pending.cmd'
+    [IO.File]::WriteAllText($target, ('@echo dispatched>"{0}"' -f "$app\dispatched"))
+    $client = Start-Process $exe -ArgumentList ('launch -- "{0}"' -f $target) -PassThru
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        $status = & $exe status
+        if ($status -match 'queue depth 1\b') { break }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Check ([bool]($status -match 'queue depth 1\b')) 'interactive launcher is queued before removal'
+    $lease = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+    try {
+        $remove = Start-Process $Setup -ArgumentList ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /Mode=3 /DIR="{0}"' -f $app) -PassThru
+        $deadline = [DateTime]::UtcNow.AddSeconds(35)
+        while ((Registration) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+        Check (!(Registration) -and (Test-Path $exe)) 'removal waits for a transient image lock after deleting registration'
+    } finally { $lease.Dispose() }
+    Check ($remove.WaitForExit(60000) -and $remove.ExitCode -eq 0 -and $client.WaitForExit(10000) -and
+        $client.ExitCode -ne 0 -and !(Test-Path "$app\dispatched")) 'queued client exits without dispatch and removal completes after the lock clears'
     Check (!(Registration) -and !(Test-Path $exe) -and !(Test-Path $json) -and !(Test-Path $product)) 'wizard removes active service and fixed-path payload after a custom DIR install'
     Run $Setup '/COORDINATOR=1'
     Run $uninstaller

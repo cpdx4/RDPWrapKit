@@ -8,7 +8,7 @@ Run the downloaded installer from PowerShell on the host, accept its usual admin
 .\RDPWrapKit-Setup.exe /COORDINATOR=1
 ```
 
-An ordinary Install also places the launcher and default configuration under the 64-bit Program Files directory. Enabling the service later takes another Install with the switch. Account and shortcut creation within Install support the coordinator. Maintenance modes skip it. Use elevated 64-bit PowerShell for service administration and ordinary PowerShell in the user's RDP session for launches.
+An ordinary Install also places the launcher and default configuration under the 64-bit Program Files directory. Enabling the service later takes another Install with the switch. Account and shortcut creation within Install support the coordinator. Maintenance modes skip it. Use 64-bit PowerShell for the examples below. Elevate it for service administration. Run launches in the user's ordinary RDP session.
 
 ```powershell
 $directory = Join-Path $env:ProgramFiles 'RDPWrapKit\Coordinator'
@@ -62,7 +62,7 @@ Set-Service -Name $service -StartupType Automatic
 Start-Service -Name $service
 ```
 
-Repair with **Install** preserves the configuration and service startup type, including Disabled. Both the wizard's **Uninstall** action and Windows' standard RDPWrapKit uninstaller remove the owned service and its fixed-path files. Save a copy of the configuration before uninstalling if you want to reuse it.
+Repair with **Install** preserves the configuration and service startup type, including Disabled. Setup stops if an existing payload, its directory or the service definition grants untrusted write access. Restore trusted ownership and restricted permissions, then rerun Setup. Both the wizard's **Uninstall** action and Windows' standard RDPWrapKit uninstaller remove the owned service and its fixed-path files. Save a copy of the configuration before uninstalling if you want to reuse it.
 
 ## Purpose and boundaries
 

@@ -44,7 +44,21 @@ end;
 #include "..\scripts\CoordinatorSetup.iss"
 
 procedure CurStepChanged(Step: TSetupStep);
+var
+  Barrier: string;
+  I: Integer;
 begin
+  Barrier := ExpandConstant('{param:Barrier|}');
+  if (Step = ssInstall) and FixtureInstall and (Barrier <> '') then
+  begin
+    SaveStringToFile(Barrier + '.ready', '', False);
+    for I := 1 to 600 do
+    begin
+      if FileExists(Barrier + '.continue') then break;
+      Sleep(100);
+    end;
+    if not FileExists(Barrier + '.continue') then RaiseException('Fixture barrier timed out');
+  end;
   if (Step = ssInstall) and (SelectedInstallMode = installModeUninstall) then
     DeleteFile(ExpandConstant('{app}\product-fixture.txt'));
 end;

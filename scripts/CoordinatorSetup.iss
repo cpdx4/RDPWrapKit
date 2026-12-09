@@ -13,7 +13,8 @@ const
   CoordinatorConfig = '{#CoordinatorDir}\coordinator.json';
 var
   CoordinatorManager: Variant;
-  CoordinatorEnabled, CoordinatorRestoreRunning, CoordinatorStartFailed: Boolean;
+  CoordinatorEnabled, CoordinatorCreate, CoordinatorRestoreRunning, CoordinatorStartFailed: Boolean;
+  CoordinatorLock: THandle;
   CoordinatorOutput: string;
 
 function CoordinatorOpenProcess(Access: Cardinal; Inherit: Boolean; PID: Cardinal): THandle;
@@ -22,6 +23,48 @@ function CoordinatorWaitProcess(Process: THandle; Timeout: Cardinal): Cardinal;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 function CoordinatorCloseProcess(Process: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function CoordinatorCreateFile(Name: string; Access, Share: Cardinal; SA: THandle;
+  Mode, Flags: Cardinal; Template: THandle): THandle; external 'CreateFileW@kernel32.dll stdcall';
+function CoordinatorDeleteFile(Name: string): Boolean; external 'DeleteFileW@kernel32.dll stdcall';
+
+type
+  TCoordinatorStatus = record
+    ServiceType, State, Controls, Win32Code, SpecificCode, Checkpoint, WaitHint: Cardinal;
+  end;
+function CoordinatorSCM(Machine, Database: THandle; Rights: Cardinal): THandle;
+  external 'OpenSCManagerW@advapi32.dll stdcall';
+function CoordinatorOpenService(Manager: THandle; Name: string; Rights: Cardinal): THandle;
+  external 'OpenServiceW@advapi32.dll stdcall';
+function CoordinatorCloseService(Service: THandle): Boolean; external 'CloseServiceHandle@advapi32.dll stdcall';
+function CoordinatorStopService(Service: THandle; Control: Cardinal; var Status: TCoordinatorStatus): Boolean;
+  external 'ControlService@advapi32.dll stdcall';
+function CoordinatorStartService(Service: THandle; Count: Cardinal; Args: THandle): Boolean;
+  external 'StartServiceW@advapi32.dll stdcall';
+function CoordinatorDeleteService(Service: THandle): Boolean; external 'DeleteService@advapi32.dll stdcall';
+
+procedure CoordinatorNativeError(const Operation: string; Code: Integer);
+begin
+  RaiseException(Operation + ' failed with Win32 error ' + IntToStr(Code) + ': ' + SysErrorMessage(Code));
+end;
+
+function CoordinatorHandle(Rights: Cardinal): THandle;
+var
+  Manager: THandle;
+  Code: Integer;
+begin
+  Manager := CoordinatorSCM(0, 0, 1);
+  if Manager = 0 then CoordinatorNativeError('OpenSCManager', DLLGetLastError);
+  try
+    Result := CoordinatorOpenService(Manager, CoordinatorName, Rights);
+    if Result = 0 then
+    begin
+      Code := DLLGetLastError;
+      if Code <> 1060 then CoordinatorNativeError('OpenService ' + CoordinatorName, Code);
+    end;
+  finally
+    CoordinatorCloseService(Manager);
+  end;
+end;
 
 function InstallCoordinatorPayload: Boolean;
 begin
@@ -61,24 +104,53 @@ begin
   Result := CoordinatorManager.ExecQuery('SELECT * FROM Win32_Service WHERE ' + Filter);
 end;
 
-// A separately named service can still run our image under another account.
-procedure CheckOtherCoordinatorServices;
+// Embed the administrator's read-only checks in Setup and Uninstall. Neither
+// executes a script from the installation being inspected.
+procedure CoordinatorPreflight(const Options: string);
 var
-  Services, Service: Variant;
-  I: Integer;
-  Command, Image: string;
+  Script: TStringList;
+  Path: string;
+  Code: Integer;
 begin
-  Image := ExpandConstant(CoordinatorExe);
-  Services := CoordinatorQuery('Name <> ''' + CoordinatorName + ''' AND PathName LIKE ''%Coordinator.exe%''');
-  for I := 0 to Services.Count - 1 do
+  Path := ExpandConstant('{tmp}\RDPWrapKit-CoordinatorPreflight.ps1');
+  Script := TStringList.Create;
+  try
+#define CoordinatorSource FileOpen(ExtractFilePath(__PATHFILENAME__) + "ManageCoordinator.ps1")
+#if !CoordinatorSource
+  #error Cannot open ManageCoordinator.ps1
+#endif
+#sub CoordinatorScriptLine
+    Script.Add('{#StringChange(FileRead(CoordinatorSource), "'", "''")}');
+#endsub
+#for {0; !FileEof(CoordinatorSource); 0} CoordinatorScriptLine
+#expr FileClose(CoordinatorSource)
+    Script.SaveToFile(Path);
+  finally
+    Script.Free;
+  end;
+  CoordinatorOutput := '';
+  if not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Path +
+    '" -Image "' + ExpandConstant(CoordinatorExe) + '" -ServiceName ' + CoordinatorName + ' ' + Options,
+    '', SW_HIDE, ewWaitUntilTerminated, Code, @CaptureCoordinatorOutput) then
+    CoordinatorNativeError('Run coordinator preflight', Code);
+  if Code <> 0 then RaiseException('Coordinator preflight failed: ' + CoordinatorOutput);
+end;
+
+procedure LockCoordinator;
+var
+  Code: Integer;
+begin
+  CoordinatorPreflight('-RootOnly');
+  // OPEN_ALWAYS without sharing. A crashed installer releases the handle and
+  // the delete-on-close file automatically. Existing empty files also work.
+  CoordinatorLock := CoordinatorCreateFile(ExpandConstant('{commonpf64}\RDPWrapKitLaunchCoordinator.lock'),
+    $10000, 0, 0, 4, $04200000, 0); // DELETE, DELETE_ON_CLOSE | OPEN_REPARSE_POINT
+  if CoordinatorLock = THandle(-1) then
   begin
-    Service := Services.ItemIndex(I);
-    Command := Service.PathName;
-    Command := Trim(Command);
-    if (CompareText(Copy(Command, 1, Length(Image) + 2), '"' + Image + '"') = 0) or
-       ((CompareText(Copy(Command, 1, Length(Image)), Image) = 0) and
-        (Trim(Copy(Command, Length(Image) + 1, 1)) = '')) then
-      RaiseException('A foreign service uses ' + Image + ': ' + Service.Name);
+    Code := DLLGetLastError;
+    if (Code = 32) or (Code = 5) then RaiseException('Another coordinator setup or removal may be active. Retry after it exits. ' + SysErrorMessage(Code));
+    CoordinatorNativeError('Acquire coordinator installation lock', Code);
   end;
 end;
 
@@ -131,10 +203,11 @@ begin
     '. Last service state: ' + Service.State);
 end;
 
-procedure StopCoordinator(const Service: Variant);
+procedure StopCoordinator(Handle: THandle; const Service: Variant);
 var
   Process: THandle;
   Code: Integer;
+  Status: TCoordinatorStatus;
 begin
   if Service.State = 'Stopped' then exit;
   Process := 0;
@@ -148,7 +221,8 @@ begin
     end;
   end;
   try
-    if Service.State <> 'Stop Pending' then RunCoordinatorSC('stop ' + CoordinatorName);
+    if Service.State <> 'Stop Pending' then
+      if not CoordinatorStopService(Handle, 1, Status) then CoordinatorNativeError('Stop coordinator', DLLGetLastError);
     WaitForCoordinator('Stopped');
     if Process <> 0 then
       if CoordinatorWaitProcess(Process, 30000) <> 0 then
@@ -158,47 +232,79 @@ begin
   end;
 end;
 
+procedure DeleteCoordinatorPayload(const Path: string);
+var
+  I, Code: Integer;
+begin
+  for I := 0 to 60 do
+  begin
+    if CoordinatorDeleteFile(Path) then exit;
+    Code := DLLGetLastError;
+    if (Code = 2) or (Code = 3) then exit;
+    if (Code <> 5) and (Code <> 32) and (Code <> 33) then break;
+    Sleep(250);
+  end;
+  CoordinatorNativeError('Delete ' + Path, Code);
+end;
+
 procedure RemoveCoordinator;
 var
   Service: Variant;
   Image, Config: string;
+  Handle: THandle;
 begin
+  LockCoordinator;
   Image := ExpandConstant(CoordinatorExe);
   Config := ExpandConstant(CoordinatorConfig);
   if not FileExists(Image) and not FileExists(Config) and
      not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\' + CoordinatorName) then exit;
-  CheckOtherCoordinatorServices;
-  Service := OwnedCoordinator;
-  if not VarIsEmpty(Service) then
+  CoordinatorPreflight('');
+  Handle := CoordinatorHandle($10024); // DELETE | STOP | QUERY_STATUS
+  if Handle <> 0 then
   begin
-    StopCoordinator(Service);
-    RunCoordinatorSC('delete ' + CoordinatorName);
+    try
+      Service := OwnedCoordinator;
+      if VarIsEmpty(Service) then RaiseException('Cannot verify registration for ' + CoordinatorName);
+      StopCoordinator(Handle, Service);
+      if not CoordinatorDeleteService(Handle) then CoordinatorNativeError('Delete coordinator service', DLLGetLastError);
+    finally
+      CoordinatorCloseService(Handle);
+    end;
     WaitForCoordinator('deleted');
   end;
   // The fixed path can be outside {app}. A preserved pre-existing config also
   // might never have been entered in the standard uninstaller's file log.
-  if FileExists(Image) and not DeleteFile(Image) then RaiseException('Could not delete ' + Image);
-  if FileExists(Config) and not DeleteFile(Config) then RaiseException('Could not delete ' + Config);
+  DeleteCoordinatorPayload(Image);
+  DeleteCoordinatorPayload(Config);
   RemoveDir(ExtractFileDir(Image));
 end;
 
-procedure StartCoordinator;
+procedure StartCoordinator(AllowCreate: Boolean);
 var
   Service: Variant;
+  Handle: THandle;
 begin
-  CheckOtherCoordinatorServices;
-  Service := OwnedCoordinator;
-  if VarIsEmpty(Service) then
+  CoordinatorPreflight('');
+  Handle := CoordinatorHandle($14); // START | QUERY_STATUS
+  if Handle = 0 then
   begin
+    if not AllowCreate then RaiseException('The coordinator registration disappeared during repair. Rerun Setup with /COORDINATOR=1 to opt in.');
     RunCoordinatorSC('create ' + CoordinatorName +
       ' type= own start= auto obj= "NT AUTHORITY\LocalService" binPath= "\"' +
       ExpandConstant(CoordinatorExe) + '\" service"');
-    Service := OwnedCoordinator;
-    if VarIsEmpty(Service) then RaiseException('Cannot verify newly registered ' + CoordinatorName);
+    Handle := CoordinatorHandle($14);
+    if Handle = 0 then RaiseException('Cannot find newly registered ' + CoordinatorName);
   end;
-  if (Service.StartMode = 'Disabled') or (Service.State = 'Running') then exit;
-  RunCoordinatorSC('start ' + CoordinatorName);
-  WaitForCoordinator('Running');
+  try
+    if AllowCreate then CoordinatorPreflight('');
+    Service := OwnedCoordinator;
+    if VarIsEmpty(Service) then RaiseException('Cannot verify registration for ' + CoordinatorName);
+    if (Service.StartMode = 'Disabled') or (Service.State = 'Running') then exit;
+    if not CoordinatorStartService(Handle, 0, 0) then CoordinatorNativeError('Start coordinator', DLLGetLastError);
+    WaitForCoordinator('Running');
+  finally
+    CoordinatorCloseService(Handle);
+  end;
 end;
 
 procedure CoordinatorError(const Detail: string);
@@ -216,6 +322,7 @@ end;
 procedure CoordinatorSetupStep(Step: TSetupStep);
 var
   Service: Variant;
+  Handle: THandle;
 begin
   if Step = ssInstall then
   begin
@@ -223,15 +330,20 @@ begin
       if SelectedInstallMode = installModeUninstall then RemoveCoordinator
       else if InstallCoordinatorPayload then
       begin
-        CheckOtherCoordinatorServices;
-        Service := OwnedCoordinator;
-        CoordinatorEnabled := ExpandConstant('{param:COORDINATOR|0}') = '1';
-        if not VarIsEmpty(Service) then
-        begin
-          CoordinatorEnabled := True;
-          CoordinatorRestoreRunning := Service.State = 'Running';
-          StopCoordinator(Service);
-        end;
+        LockCoordinator;
+        CoordinatorPreflight('');
+        Handle := CoordinatorHandle($24); // STOP | QUERY_STATUS
+        CoordinatorCreate := (Handle = 0) and (ExpandConstant('{param:COORDINATOR|0}') = '1');
+        CoordinatorEnabled := (Handle <> 0) or CoordinatorCreate;
+        if Handle <> 0 then
+          try
+            Service := OwnedCoordinator;
+            if VarIsEmpty(Service) then RaiseException('Cannot verify registration for ' + CoordinatorName);
+            CoordinatorRestoreRunning := Service.State = 'Running';
+            StopCoordinator(Handle, Service);
+          finally
+            CoordinatorCloseService(Handle);
+          end;
       end;
     except
       CoordinatorError(GetExceptionMessage);
@@ -242,7 +354,7 @@ begin
   begin
     CoordinatorRestoreRunning := False;
     try
-      StartCoordinator;
+      StartCoordinator(CoordinatorCreate);
     except
       CoordinatorStartFailed := True;
       CoordinatorError(GetExceptionMessage + '. Check ' + ExpandConstant(CoordinatorConfig) + ' and rerun Setup.');
@@ -256,7 +368,7 @@ begin
   if CoordinatorRestoreRunning then
     try
       // Inno rolled back or canceled its copy after stopping an active service.
-      if not VarIsEmpty(OwnedCoordinator) then StartCoordinator;
+      StartCoordinator(False);
     except
       CoordinatorError(GetExceptionMessage);
     end;
