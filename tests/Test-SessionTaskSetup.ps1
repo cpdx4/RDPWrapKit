@@ -36,7 +36,8 @@ function Run-Setup([string] $Exe, [string[]] $Options = @(), [switch] $ExpectFai
 if ((Find-Task) -or (Test-Path -LiteralPath $directory)) { throw 'Test installation already exists.' }
 try {
     $registrationFailure = Run-Setup $Setup '/RegistrationError=1' -ExpectFailure -CaptureLog
-    Check ($registrationFailure -match 'schtasks\.exe returned 1\r?\n\s*ERROR: \S') 'registration exception includes the native diagnostic and exit code'
+    $registrationPattern = 'Registration exception: schtasks\.exe returned -?[1-9]\d*\r?\n(?:[ \t]*\r?\n)*[ \t]+\S'
+    Check ($registrationFailure -match $registrationPattern) 'registration exception includes the native diagnostic and exit code'
     foreach ($mode in 1, 2, 4, 5, 6, 3) {
         Run-Setup $Setup "/Mode=$mode"
         Check (-not (Find-Task) -and -not (Test-Path -LiteralPath $payload)) "mode $mode skips the hook"
