@@ -34,6 +34,12 @@ public static class CoordinatorPreflight {
     static extern uint GetFullPathName(string path, uint size, StringBuilder buffer, IntPtr part);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern uint QueryDosDevice(string name, StringBuilder target, uint size);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr FindFirstVolume(StringBuilder volume, int size);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool FindNextVolume(IntPtr search, StringBuilder volume, int size);
+    [DllImport("kernel32.dll")]
+    static extern bool FindVolumeClose(IntPtr search);
     [DllImport("userenv.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool ExpandEnvironmentStringsForUser(IntPtr token, string input, StringBuilder output, uint size);
     [DllImport("kernel32.dll", SetLastError=true)]
@@ -83,6 +89,18 @@ public static class CoordinatorPreflight {
     public static string DosName(string name) {
         var output = new StringBuilder(32768);
         return QueryDosDevice(name, output, (uint)output.Capacity) == 0 ? null : output.ToString();
+    }
+    public static string[] LocalVolumes() {
+        var names = new System.Collections.Generic.List<string>();
+        var name = new StringBuilder(128); // A volume GUID path has a fixed length.
+        IntPtr search = FindFirstVolume(name, name.Capacity);
+        if (search == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot enumerate local volumes");
+        try {
+            do { names.Add(name.ToString()); } while (FindNextVolume(search, name, name.Capacity));
+            int error = Marshal.GetLastWin32Error();
+            if (error != 18) throw new Win32Exception(error, "Cannot enumerate local volumes");
+            return names.ToArray();
+        } finally { FindVolumeClose(search); }
     }
     // Only the local volume root is opened by absolute file name. Each subsequent
     // open has exactly one component relative to a directory handle we already hold.
@@ -246,11 +264,10 @@ function Check-Permissions($Path, $Kind, [int64]$Mask, [switch]$CurrentOnly) {
     }
 }
 
-function Get-CoordinatorNamespace {
+function Get-CoordinatorNamespace([switch]$VolumesOnly) {
     $space = [pscustomobject]@{ Volumes=@{}; Drives=@{}; Shares=@{}; Hosts=@{}; SystemRoot=[CoordinatorPreflight]::ExpandSystem('%SystemRoot%') }
-    foreach ($volume in Get-CimInstance Win32_Volume -Property DeviceID,DriveType) {
-        if ($volume.DriveType -notin 2,3,5,6) { continue }
-        $guid = $volume.DeviceID.TrimEnd('\')
+    foreach ($volume in [CoordinatorPreflight]::LocalVolumes()) {
+        $guid = $volume.TrimEnd('\')
         $volumeName = $guid.Substring(4)
         $device = [CoordinatorPreflight]::GlobalDosName($volumeName)
         if ($device -match '^\\Device\\[^\\/]+$') {
@@ -258,6 +275,7 @@ function Get-CoordinatorNamespace {
             $space.Drives[$volumeName] = $device
         }
     }
+    if ($VolumesOnly) { return $space }
     foreach ($share in Get-CimInstance Win32_Share -Property Name,Path,Type) {
         if ($share.Path -and ($share.Type -band 65535) -eq 0) { $space.Shares[$share.Name] = $share.Path }
     }
@@ -285,6 +303,7 @@ function Resolve-CoordinatorReference([string]$Reference, [bool]$Driver, $Space)
             }
             $path = $ordinary
         }
+        if ($path.StartsWith('\\.\')) { $path = [CoordinatorPreflight]::FullName($path) }
         $namespace = $path -match $prefix
         if ($namespace) {
             $path = $path.Substring($Matches[0].Length)
@@ -395,43 +414,50 @@ function Check-CoordinatorRegistration($Name, [string]$Command, [bool]$Driver, $
             $found = Check-CoordinatorReference $candidate $Name $Driver $Destination $Space
             if (!$Driver -and ($candidate -split '[\\/]')[-1] -notmatch '\.') {
                 # A service can run an exact extensionless file or an .exe candidate.
-                $null = Check-CoordinatorReference ($candidate + '.exe') $Name $false $Destination $Space
-            } elseif ($found) { break }
+                $withExtension = Check-CoordinatorReference ($candidate + '.exe') $Name $false $Destination $Space
+                $found = $found -or $withExtension
+            }
+            if ($found) { break }
         }
     } catch { throw "Check the image location of registration '$Name' before retrying. $($_.Exception.Message)" }
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
-$programFiles = $env:ProgramW6432
-if (!$programFiles) { $programFiles = [Environment]::GetFolderPath('ProgramFiles') }
-if ($RootOnly) {
-    if ([IO.File]::GetAttributes($programFiles) -band [IO.FileAttributes]::ReparsePoint) { throw "Unsafe Program Files reparse point: $programFiles" }
-    Check-Permissions $programFiles 1 0x500D0156
-    for ($parent = [IO.Directory]::GetParent($programFiles); $parent; $parent = $parent.Parent) {
-        Check-Permissions $parent.FullName 1 0x500D0040 -CurrentOnly
-    }
-    return
-}
-$directory = Split-Path $Image
-$config = Join-Path $directory 'coordinator.json'
-foreach ($path in @($Image, $config, $directory, (Split-Path $directory), $programFiles) | Select-Object -Unique) {
-    try { $attributes = [IO.File]::GetAttributes($path) }
-    catch [IO.FileNotFoundException] { continue }
-    catch [IO.DirectoryNotFoundException] { continue }
-    if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw "Unsafe coordinator destination $path is a reparse point. Restore a protected Program Files directory."
-    }
-    Check-Permissions $path 1 0x500D0156 # file/dir writes, delete, change ACL/owner, generic write/all
-}
-Check-Permissions $ServiceName 2 0x500D0002 # service change-config, delete, change ACL/owner, generic write/all
-Check-Permissions "MACHINE\SYSTEM\CurrentControlSet\Services\$ServiceName" 4 0x500D0026 # set value, create subkey/link, delete, ACL/owner, generic write/all
-
-$space = Get-CoordinatorNamespace
-$drive = $Image.Substring(0,2)
+# Inno passes <commonpf64>\<product>\Coordinator\Coordinator.exe in both modes.
+$directory = [IO.Path]::GetDirectoryName($Image)
+$product = [IO.Path]::GetDirectoryName($directory)
+$programFiles = [IO.Path]::GetDirectoryName($product)
+if ($programFiles -notmatch '^([A-Z]:)\\') { throw "Unsupported Program Files root $programFiles" }
+$drive = $Matches[1]
+$space = Get-CoordinatorNamespace -VolumesOnly:$RootOnly
 $backing = [CoordinatorPreflight]::GlobalDosName($drive)
 if (!$backing -or $backing -ne [CoordinatorPreflight]::DosName($drive) -or !$space.Volumes.ContainsKey($backing)) {
     throw "Cannot verify the installer and system use the same local Program Files drive $drive."
 }
+$ancestors = @()
+for ($parent = [IO.Directory]::GetParent($programFiles); $parent; $parent = $parent.Parent) {
+    $ancestors = @($parent.FullName) + $ancestors
+}
+# The lock-time pass also precedes Inno's file-existence checks during legacy removal.
+# Validate each containing directory before inspecting anything below it.
+$config = [IO.Path]::Combine($directory, 'coordinator.json')
+$paths = $ancestors + @($programFiles, $product, $directory, $Image, $config)
+foreach ($path in $paths | Select-Object -Unique) {
+    try { $attributes = [IO.File]::GetAttributes($path) }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        if ($path -eq $programFiles -or $path -in $ancestors) { throw }
+        continue
+    }
+    if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Unsafe coordinator destination $path is a reparse point. Restore a protected Program Files directory."
+    }
+    if ($path -in $ancestors) { Check-Permissions $path 1 0x500D0040 -CurrentOnly }
+    else { Check-Permissions $path 1 0x500D0156 } # file/dir writes, delete, change ACL/owner, generic write/all
+}
+if ($RootOnly) { return }
+Check-Permissions $ServiceName 2 0x500D0002 # service change-config, delete, change ACL/owner, generic write/all
+Check-Permissions "MACHINE\SYSTEM\CurrentControlSet\Services\$ServiceName" 4 0x500D0026 # set value, create subkey/link, delete, ACL/owner, generic write/all
+
 $destination = (Resolve-CoordinatorReference $Image $false $space).Identity
 $services = foreach ($class in 'Win32_Service', 'Win32_SystemDriver') {
     Get-CimInstance $class -Property Name,PathName -Filter "Name <> '$ServiceName'"

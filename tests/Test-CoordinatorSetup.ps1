@@ -125,6 +125,7 @@ try {
         foreach ($reference in @(
             '\\localhost\fixture-share\Coordinator.exe', '\\?\UNC\localhost\fixture-share\Coordinator.exe',
             '\\localhost\fixture-share\..\Coordinator.exe', '\\localhost\fixture-share/Coordinator.exe',
+            ('\\.\' + $exe + '.'), '\\.\UNC\localhost\fixture-share\Coordinator.exe.',
             '\??\UNC\localhost\fixture-share\Coordinator.exe', 'J:\Coordinator.exe',
             ('\\.\' + $volumePath.Substring(4) + $exe.Substring(3)),
             ('\\?\GLOBALROOT' + $ntImage), $ntImage, ('\DosDevices\' + $exe)
@@ -161,6 +162,10 @@ try {
             Check ($reason -match 'foreign service' -and $reason.Contains($otherName)) 'driver uses its entire unquoted filename despite an existing executable at an earlier space'
             $reason = RegistrationError ('"{0}" argument' -f $extensionless) $false
             Check ($reason -match 'foreign service' -and $reason.Contains($otherName)) 'service checks the exact extensionless image even when its .exe sibling exists'
+            Remove-Item -LiteralPath $extensionless
+            [IO.File]::WriteAllText($extensionless, 'separate extensionless file')
+            $reason = RegistrationError ($extensionless + ' --format %RDPWRAPKIT_FIXTURE_UNDEFINED%') $false
+            Check (!$reason) 'selection of an unrelated extensionless file and its .exe sibling ends the image scan before service arguments'
         } finally { Remove-Item -LiteralPath $driverImage, $extensionless, "$prefix.exe", "$extensionless.exe" }
         foreach ($reference in '%RDPWRAPKIT_FIXTURE_UNDEFINED%\image.exe', '\\.\RdpWrapKitFixtureDevice') {
             $reason = RegistrationError $reference $false
@@ -200,6 +205,30 @@ try {
                 [IO.Directory]::Delete($changing)
             }
         }
+    }
+    $originalProgramFiles = $env:ProgramW6432
+    try {
+        $env:ProgramW6432 = Join-Path $root 'unrelated environment override'
+        & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PSScriptRoot\..\scripts\ManageCoordinator.ps1" -Image $exe -ServiceName $name -RootOnly
+        Check ($LASTEXITCODE -eq 0) 'destination ancestors come from the installer image despite an unrelated ProgramW6432 environment value'
+    } finally { $env:ProgramW6432 = $originalProgramFiles }
+    $foreignTree = Join-Path $root 'linked fixture data'
+    $null = [IO.Directory]::CreateDirectory($foreignTree)
+    [IO.File]::WriteAllText("$foreignTree\coordinator.json", 'unrelated content')
+    Move-Item $dir $saved
+    try {
+        $null = New-Item -ItemType Junction -Path "$foreignTree\Coordinator.exe" -Target $saved
+        $null = New-Item -ItemType Junction -Path $dir -Target $foreignTree
+        $parentError = "Unsafe coordinator destination $dir is a reparse point"
+        foreach ($program in $Setup, $uninstaller) {
+            $log = Run $program -Failure
+            Check ($log.Contains($parentError) -and [IO.File]::ReadAllText("$foreignTree\coordinator.json") -ceq 'unrelated content') "destination parent is rejected before its linked child is inspected by $program"
+        }
+    } finally {
+        if ([IO.Directory]::Exists($dir)) { [IO.Directory]::Delete($dir) }
+        if ([IO.Directory]::Exists("$foreignTree\Coordinator.exe")) { [IO.Directory]::Delete("$foreignTree\Coordinator.exe") }
+        Remove-Item -LiteralPath $foreignTree -Recurse
+        Move-Item $saved $dir
     }
     $aliasDir = Join-Path $root 'aliased directory'
     $null = New-Item -ItemType Junction -Path $aliasDir -Target $dir
