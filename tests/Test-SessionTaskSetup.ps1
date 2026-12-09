@@ -21,7 +21,7 @@ function Check([bool] $Condition, [string] $Name) {
     $script:passed++
     Write-Output "PASS $Name"
 }
-function Run-Setup([string] $Exe, [string[]] $Options = @(), [switch] $ExpectFailure) {
+function Run-Setup([string] $Exe, [string[]] $Options = @(), [switch] $ExpectFailure, [switch] $CaptureLog) {
     $log = [IO.Path]::GetTempFileName()
     try {
         $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/LOG="{0}"' -f $log)) + $Options
@@ -30,10 +30,13 @@ function Run-Setup([string] $Exe, [string[]] $Options = @(), [switch] $ExpectFai
             Get-Content -LiteralPath $log
             throw "$Exe exited with $($process.ExitCode)"
         }
+        if ($CaptureLog) { Get-Content -LiteralPath $log -Raw }
     } finally { Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue }
 }
 if ((Find-Task) -or (Test-Path -LiteralPath $directory)) { throw 'Test installation already exists.' }
 try {
+    $registrationFailure = Run-Setup $Setup '/RegistrationError=1' -ExpectFailure -CaptureLog
+    Check ($registrationFailure -match 'schtasks\.exe returned 1\r?\n\s*ERROR: \S') 'registration exception includes the native diagnostic and exit code'
     foreach ($mode in 1, 2, 4, 5, 6, 3) {
         Run-Setup $Setup "/Mode=$mode"
         Check (-not (Find-Task) -and -not (Test-Path -LiteralPath $payload)) "mode $mode skips the hook"

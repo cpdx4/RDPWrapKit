@@ -19,6 +19,7 @@ const
   InteractiveGroupSid = 'S-1-5-4';
 var
   SessionTaskInstallFailed: Boolean;
+  SessionTaskOutput: string;
 
 function ShouldInstallSessionTask: Boolean;
 begin
@@ -44,12 +45,28 @@ begin
   end;
 end;
 
+procedure LogSessionTaskOutput(const Line: string; const Error, FirstLine: Boolean);
+begin
+  Log(Line);
+  if not Error then SessionTaskOutput := SessionTaskOutput + #13#10 + Line;
+end;
+
+procedure RegisterSessionTask(const XmlFile: string);
+var
+  ExitCode: Integer;
+begin
+  SessionTaskOutput := '';
+  if not ExecAndLogOutput(ExpandConstant('{sys}\schtasks.exe'),
+    '/Create /TN "' + SessionTaskName + '" /XML "' + XmlFile + '" /F',
+    '', SW_HIDE, ewWaitUntilTerminated, ExitCode, @LogSessionTaskOutput) then RaiseException(SysErrorMessage(ExitCode));
+  if ExitCode <> 0 then RaiseException('schtasks.exe returned ' + IntToStr(ExitCode) + SessionTaskOutput);
+end;
+
 procedure ConfigureSessionTask(Remove: Boolean; var Operation: string);
 var
   Service, Root, Existing, Definition, Principal, Settings, Triggers, Trigger, Actions, Action: Variant;
   FileSystem, XmlStream: Variant;
   ScriptPath, HostPath, XmlFile: string;
-  ExitCode: Integer;
 begin
   Operation := 'connect to Task Scheduler';
   Service := {#SessionSchedulerFactory};
@@ -106,10 +123,7 @@ begin
       XmlStream.Close;
     end;
     Operation := 'register the definition for the interactive group';
-    if not ExecAndLogOutput(ExpandConstant('{sys}\schtasks.exe'),
-      '/Create /TN "' + SessionTaskName + '" /XML "' + XmlFile + '" /F',
-      '', SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) then RaiseException(SysErrorMessage(ExitCode));
-    if ExitCode <> 0 then RaiseException('schtasks.exe returned ' + IntToStr(ExitCode));
+    RegisterSessionTask(XmlFile);
   finally
     DeleteFile(XmlFile);
   end;

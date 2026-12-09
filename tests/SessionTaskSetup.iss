@@ -32,3 +32,15 @@ begin
 end;
 
 #include "..\scripts\RdpSessionTask.iss"
+
+function InitializeSetup: Boolean;
+begin
+  Result := True;
+  if ExpandConstant('{param:RegistrationError|0}') <> '1' then exit;
+  try
+    RegisterSessionTask(ExpandConstant('{tmp}\Missing-Task.xml'));
+  except
+    Log('Registration exception: ' + GetExceptionMessage);
+    Result := False;
+  end;
+end;
