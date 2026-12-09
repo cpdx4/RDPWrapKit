@@ -113,6 +113,53 @@ try {
         Write-Host "Shortcut configured directory '$work'; recorded '$($record[2])'; argument '$($record[3])'."
         Assert ((Test-Path -LiteralPath (Join-Path $record[2] 'configured.lnk')) -and $record[3] -eq 'linked') 'shortcut preserves configured directory and arguments'
         Remove-Item "$work\shortcut.txt"
+        # Admission retains this caller's previous grant until its fixed expiry.
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        do {
+            $status = & $exe status
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read coordinator status before the desktop launch.' }
+            if ($status -match '\. Ready$') { break }
+            Start-Sleep -Milliseconds 200
+        } while ([DateTime]::UtcNow -lt $deadline)
+        Assert ($status -match '\. Ready$') "prior grant expired before opening outer shortcut ($status)"
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LauncherDialog {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string title);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr SendMessage(IntPtr window, uint msg, IntPtr length, StringBuilder buffer);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint msg, IntPtr w, IntPtr l);
+    public static IntPtr Find(int pid) {
+        IntPtr dialog = IntPtr.Zero;
+        int owner;
+        while ((dialog = FindWindowEx(IntPtr.Zero, dialog, "#32770", "RDPWrapKit launch coordinator")) != IntPtr.Zero)
+            if (GetWindowThreadProcessId(dialog, out owner) != 0 && owner == pid) return dialog;
+        return IntPtr.Zero;
+    }
+    public static string Text(IntPtr dialog) {
+        IntPtr label = IntPtr.Zero;
+        var result = new StringBuilder();
+        while ((label = FindWindowEx(dialog, label, "Static", null)) != IntPtr.Zero) {
+            var text = new StringBuilder(4096);
+            SendMessage(label, 0x000D, (IntPtr)text.Capacity, text);
+            result.Append(text);
+        }
+        return result.ToString();
+    }
+    public static bool Dismiss(IntPtr dialog, int pid) {
+        int owner;
+        IntPtr ok = GetDlgItem(dialog, 1);
+        return ok != IntPtr.Zero && GetWindowThreadProcessId(dialog, out owner) != 0 && owner == pid &&
+            PostMessage(dialog, 0x0111, (IntPtr)1, ok);
+    }
+}
+'@
         $outerLink = "$work\launch configured.lnk"
         $outer = $shell.CreateShortcut($outerLink)
         $outer.TargetPath = $exe
@@ -120,7 +167,12 @@ try {
         $outer.Save()
         $launcher = Start-Process -FilePath $outerLink -PassThru
         try {
-            Assert ($launcher.WaitForExit(45000) -and $launcher.ExitCode -eq 0) 'Windows shell opens the outer launcher shortcut'
+            if (!$launcher.WaitForExit(45000)) {
+                $dialog = [LauncherDialog]::Find($launcher.Id)
+                $detail = if ($dialog -ne [IntPtr]::Zero) { [LauncherDialog]::Text($dialog) } else { 'No error dialog found.' }
+                throw "Outer shortcut launcher $($launcher.Id) timed out. $detail"
+            }
+            Assert ($launcher.ExitCode -eq 0) 'Windows shell opens the outer launcher shortcut'
         } finally {
             if (!$launcher.HasExited) { $launcher.Kill() }
             $launcher.Dispose()
@@ -176,44 +228,6 @@ try {
     Assert ((Get-Service $name).Status -eq 'Stopped') 'real service stop'
     if ($interactive) {
         Set-Service $name -StartupType Disabled
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class LauncherDialog {
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
-    static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string title);
-    [DllImport("user32.dll")]
-    static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
-    static extern IntPtr SendMessage(IntPtr window, uint msg, IntPtr length, StringBuilder buffer);
-    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
-    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint msg, IntPtr w, IntPtr l);
-    public static IntPtr Find(int pid) {
-        IntPtr dialog = IntPtr.Zero;
-        int owner;
-        while ((dialog = FindWindowEx(IntPtr.Zero, dialog, "#32770", "RDPWrapKit launch coordinator")) != IntPtr.Zero)
-            if (GetWindowThreadProcessId(dialog, out owner) != 0 && owner == pid) return dialog;
-        return IntPtr.Zero;
-    }
-    public static string Text(IntPtr dialog) {
-        IntPtr label = IntPtr.Zero;
-        var result = new StringBuilder();
-        while ((label = FindWindowEx(dialog, label, "Static", null)) != IntPtr.Zero) {
-            var text = new StringBuilder(4096);
-            SendMessage(label, 0x000D, (IntPtr)text.Capacity, text);
-            result.Append(text);
-        }
-        return result.ToString();
-    }
-    public static bool Dismiss(IntPtr dialog, int pid) {
-        int owner;
-        IntPtr ok = GetDlgItem(dialog, 1);
-        return ok != IntPtr.Zero && GetWindowThreadProcessId(dialog, out owner) != 0 && owner == pid &&
-            PostMessage(dialog, 0x0111, (IntPtr)1, ok);
-    }
-}
-'@
         Assert-ShortcutError $outerLink "Check that $name is running"
         $missing = "$work\missing target.exe"
         $outer.Arguments = 'launch --show-errors -- "' + $missing + '"'

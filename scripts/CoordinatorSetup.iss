@@ -260,7 +260,7 @@ end;
 // without changing another hard link. Recheck on the handle used to clear the bit.
 function PrepareCoordinatorDelete(const Path: string; ClearReadOnly: Boolean): Integer;
 var
-  Attributes, Access, Share: Cardinal;
+  Attributes, Share: Cardinal;
   FileHandle: THandle;
   Info: TCoordinatorFileInfo;
   Basic: TCoordinatorBasicInfo;
@@ -274,14 +274,10 @@ begin
     exit;
   end;
   if (Attributes and 1) = 0 then exit;
-  Access := $80; // FILE_READ_ATTRIBUTES
   Share := 7;
-  if ClearReadOnly then
-  begin
-    Access := Access or $100; // FILE_WRITE_ATTRIBUTES
-    Share := 3; // exclude delete/rename while changing attributes
-  end;
-  FileHandle := CoordinatorCreateFile(Path, Access, Share, 0, 3, $00200000, 0);
+  if ClearReadOnly then Share := 3; // exclude delete/rename while changing attributes
+  // Check FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES before service removal.
+  FileHandle := CoordinatorCreateFile(Path, $180, Share, 0, 3, $00200000, 0);
   if FileHandle = THandle(-1) then
   begin
     Result := DLLGetLastError;

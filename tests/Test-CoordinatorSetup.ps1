@@ -409,9 +409,28 @@ try {
         }
     } finally { $null = NativeSC @('sdset', $name, $sddl) }
 
+    $servicePid = (Registration).ProcessId
+    $acl = Get-Acl $json
+    $original = $acl.Sddl
+    $administrators = [Security.Principal.SecurityIdentifier]'S-1-5-32-544'
+    (Get-Item $json).IsReadOnly = $true
+    try {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($administrators, 'WriteAttributes', 'Deny')))
+        Set-Acl $json $acl
+        foreach ($action in 'wizard', 'standard') {
+            $log = if ($action -eq 'wizard') { Run $Setup '/Mode=3' -Failure } else { Run $uninstaller -Failure }
+            Check ($log -match 'Check read-only payload' -and $log.Contains($json) -and $log -match 'Win32 error 5' -and
+                (Registration).ProcessId -eq $servicePid -and (Test-Path $exe) -and (Test-Path $product) -and
+                (Get-Item $json).IsReadOnly -and [IO.File]::ReadAllText($json) -ceq $config) "$action checks attribute-write access before stopping the service"
+        }
+    } finally {
+        $acl.SetSecurityDescriptorSddlForm($original)
+        Set-Acl $json $acl
+        (Get-Item $json).IsReadOnly = $false
+    }
+
     $alias = Join-Path $root 'independent configuration.json'
     $null = New-Item -ItemType HardLink -Path $alias -Target $json
-    $servicePid = (Registration).ProcessId
     try {
         (Get-Item $json).IsReadOnly = $true
         foreach ($action in 'wizard', 'standard') {
