@@ -517,11 +517,11 @@ var
   // names. Temp names used to be constants ({tmp}\psout.txt, {tmp}\psall.txt,
   // {tmp}\cmd_<tag>.log), so any overlap made two helpers fight over one file.
   TempFileSeq: Integer;
-  // True while StopTermService has forced the TermService start type to
-  // Disabled to break a third-party restart loop. Cleared by
-  // StartTermServiceEx, or by DeinitializeSetup when Setup ends before the
-  // service is started again, so a cancelled/failed install can never leave
-  // RDP permanently off.
+  // True while StopTermService has set the TermService start type to Disabled
+  // for the duration of Setup (the pre-0.6.5 "disable + stop" behaviour). The
+  // service stays Disabled until StartTermServiceEx restores Automatic, or
+  // DeinitializeSetup does it when Setup ends before that point, so a
+  // cancelled/failed install can never leave RDP permanently off.
   TermServiceStartTypeDisabled: Boolean;
   // True when StopTermService ended with TermService STILL RUNNING (all five
   // stop attempts failed). The field log 20261120-134424 shows why this flag
@@ -529,7 +529,8 @@ var
   // loaded in svchost, StartTermServiceEx then saw "already running" and
   // skipped the restart, so the freshly configured TermWrap was never
   // activated and the machine kept running stale code. StartTermServiceEx
-  // checks this flag and forces a real stop/start cycle in that case.
+  // also forces a real stop/start cycle whenever TermService is running at
+  // start time, whether or not this flag was set (see 20261213-232658).
   TermServiceStopIncomplete: Boolean;
 
 const
@@ -6110,6 +6111,20 @@ end;
 
 // Stop TermService with retry logic (up to 5 attempts).
 // Required before replacing TermWrap DLLs; disconnects active RDP sessions.
+//
+// Re-implements the pre-0.6.5 "disable + stop" behaviour (v0.6.3 / v0.6.4) on
+// top of the SCM-native helpers instead of PowerShell: the service start type
+// is set to Disabled BEFORE the stop attempts and stays Disabled for the rest
+// of Setup, until StartTermServiceEx restores Automatic. A Disabled service
+// cannot be restarted by anything - the SCM rejects StartService with
+// ERROR_SERVICE_DISABLED (1058) - so TermService is guaranteed to stay down
+// between this stop and the fresh start after the new ServiceDll is written.
+// Field log 20261213-232658 shows the failure this prevents: TermService was
+// already stopped when the stop ran, something restarted TermService during the
+// ~25s account-creation phase that follows, and StartTermServiceEx then logged
+// "already running" and skipped the start, so the freshly configured
+// TermWrap.dll never loaded until a reboot. DeinitializeSetup restores
+// Automatic if Setup ends before StartTermServiceEx runs.
 procedure StopTermService;
 var
   ResultCode: Integer;
@@ -6121,6 +6136,19 @@ begin
   OpTick := GetTickCount;
   LogInfo('Stopping Remote Desktop Services...');
   StatusOverlay.Caption := 'Stopping Remote Desktop Services...';
+  
+  // Disable first, exactly like the old Set-Service -StartupType Disabled call
+  // did: this is what keeps the service down while Setup rewrites the
+  // ServiceDll and creates accounts. The start type is restored to Automatic by
+  // StartTermServiceEx, or by DeinitializeSetup if Setup ends before that.
+  if not TermServiceStartTypeDisabled then
+  begin
+    TermServiceStartTypeDisabled := SvcSetStartType('TermService', SERVICE_DISABLED);
+    if TermServiceStartTypeDisabled then
+      LogInfo('StopTermService: TermService start type set to Disabled (kept until StartTermServiceEx)')
+    else
+      LogWarn('StopTermService: could not set TermService start type to Disabled; continuing with a plain stop');
+  end;
   
   // UmRdpService depends on TermService and the SCM refuses to stop a service
   // that still has running dependents (error 1051), so the dependent goes first.
@@ -6134,11 +6162,8 @@ begin
     LogDebug('StopTermService: Attempt ' + IntToStr(Attempt) + '/5');
     WizardForm.Update;
     
-    // A plain stop is tried first and the startup type is left untouched,
-    // because writing Disabled on every attempt left machines with RDP
-    // permanently off whenever an install failed midway - and it is exactly the
-    // T1562.001 "impair defences" pattern this refactor removes. Disabled is
-    // used only as the escalation further below, when a stop does not stick.
+    // TermService is already Disabled at this point (see above), so a plain
+    // stop request is enough: no restarter can bring it back while we work.
     SleepWithUI(SLEEP_MEDIUM);
     
     // Stop through the SCM: no process is spawned and no execution policy
@@ -6160,30 +6185,17 @@ begin
     ServiceRunning := not SvcWaitForState('TermService', SVC_STATE_STOPPED, SLEEP_LONG);
     LogDebug('Service running=' + BoolToStr(ServiceRunning) + ' after attempt ' + IntToStr(Attempt));
 
-    // Escalation: a plain stop never sticks when something else keeps
+    // Only reachable when the Disabled write above failed and something kept
     // (re)starting the service - Razer Cortex's service booster, an antivirus
-    // "self-heal" hook, or a leftover RDP Wrapper autoupdate task. Marking the
-    // service Disabled through the SCM closes that restart path (StartService
-    // then fails with ERROR_SERVICE_DISABLED), so the stop request issued
-    // immediately afterwards takes effect. The start type is put back to
-    // Automatic by StartTermServiceEx - or by DeinitializeSetup if Setup ends
-    // before it gets that far.
+    // "self-heal" hook, or a leftover RDP Wrapper autoupdate task. Retry the
+    // Disabled escalation (the SCM then rejects StartService with
+    // ERROR_SERVICE_DISABLED) so the next stop attempt cannot be undone by a
+    // restarter either.
     if ServiceRunning and (not TermServiceStartTypeDisabled) then
     begin
-      LogWarn('StopTermService: TermService is running again after the stop request - setting start type Disabled, then stopping again');
+      LogWarn('StopTermService: TermService is running again and its start type is not Disabled - retrying the Disabled escalation');
       TermServiceStartTypeDisabled := SvcSetStartType('TermService', SERVICE_DISABLED);
-      if TermServiceStartTypeDisabled then
-      begin
-        if not SvcStop('TermService', PS_TIMEOUT_QUERY) then
-        begin
-          LogWarn('StopTermService: SCM stop after Disabled did not confirm, retrying via sc.exe');
-          ResultCode := RunHidden('sc.exe', 'stop TermService');
-          LogDebug('StopTermService: sc.exe stop exit=' + IntToStr(ResultCode));
-        end;
-        ServiceRunning := not SvcWaitForState('TermService', SVC_STATE_STOPPED, SLEEP_LONG);
-        LogDebug('Service running=' + BoolToStr(ServiceRunning) + ' after Disabled+stop');
-      end
-      else
+      if not TermServiceStartTypeDisabled then
         LogWarn('StopTermService: could not set TermService start type to Disabled');
     end;
   end;
@@ -6210,13 +6222,16 @@ begin
   begin
     LogInfo('Service verified stopped');
     TermServiceStopIncomplete := False;
+    // TermServiceStartTypeDisabled deliberately stays True: the service stays
+    // Disabled (and cannot be restarted by anything) until StartTermServiceEx
+    // puts the start type back to Automatic when it starts the service.
   end;
   
   LogInfo('StopTermService completed [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
   LogExit('StopTermService');
 end;
 
-// Safety net for the Disabled escalation inside StopTermService. Setup can end
+// Safety net for the Disabled start type StopTermService sets. Setup can end
 // (user cancel, fatal error, wizard closed) after the service was stopped but
 // before StartTermServiceEx re-asserted the Automatic start type; without this
 // the machine would reboot with the Remote Desktop service disabled. Rewriting
@@ -6238,6 +6253,8 @@ function StartTermServiceEx: Integer;
 var
   RC: Integer;
   OpTick: Cardinal;
+  State: Cardinal;
+  ServiceWasRunning: Boolean;
 begin
   LogEntry('StartTermServiceEx');
   OpTick := GetTickCount;
@@ -6247,35 +6264,45 @@ begin
   LogDebug('Ensuring TermService startup type is Automatic');
   if SvcEnsureAutoStart('TermService') then
   begin
-    // Undo the Disabled escalation StopTermService may have used before the
-    // service is started again.
+    // Undo the Disabled start type StopTermService keeps for the duration of
+    // Setup before the service is started again.
     TermServiceStartTypeDisabled := False;
     RC := 0;
   end
   else
     RC := 1;
 
-  // StopTermService can end with the service still running (all five attempts
-  // blocked by a third-party restarter). The registry ServiceDll was rewritten
-  // AFTER that, so the in-memory image is stale: trusting "already running"
-  // here leaves the old wrapper active and the new configuration dormant -
-  // exactly the 20261120-134424 field log. Force a real stop/start cycle when
-  // that flag is set.
-  if TermServiceStopIncomplete and (not SvcStop('TermService', PS_TIMEOUT_QUERY)) then
+  // The registry ServiceDll was rewritten AFTER TermService was stopped, so a
+  // TermService that is running now still carries the OLD image. Never trust
+  // "already running": whenever the service is up - StopTermService gave up
+  // with TermServiceStopIncomplete, or something restarted it while Setup ran
+  // (field log 20261213-232658) - force a real stop/start cycle so the freshly
+  // configured TermWrap ServiceDll is actually loaded.
+  State := 0;
+  ServiceWasRunning := WinQueryServiceState('TermService', State) and (State <> SVC_STATE_STOPPED);
+  if ServiceWasRunning and ((State = SVC_STATE_STOP_PENDING) or (State = SVC_STATE_START_PENDING)) then
   begin
-    LogWarn('StartTermServiceEx: forced pre-start stop did not confirm, retrying via sc.exe');
-    RunHidden('sc.exe', 'stop TermService');
+    // A pending state settles on its own - wait for STOPPED and re-query.
+    SvcWaitForState('TermService', SVC_STATE_STOPPED, SLEEP_LONG);
+    State := 0;
+    ServiceWasRunning := WinQueryServiceState('TermService', State) and (State <> SVC_STATE_STOPPED);
   end;
-  if TermServiceStopIncomplete then
+  if ServiceWasRunning then
   begin
+    LogWarn('StartTermServiceEx: TermService is running with a stale ServiceDll image - forcing a stop before starting');
+    if not SvcStop('TermService', PS_TIMEOUT_QUERY) then
+    begin
+      LogWarn('StartTermServiceEx: forced pre-start stop did not confirm, retrying via sc.exe');
+      RunHidden('sc.exe', 'stop TermService');
+    end;
     // The stop is asynchronous; give the SCM time to settle before starting.
     SleepWithUI(SLEEP_LONG);
     if SvcWaitForState('TermService', SVC_STATE_STOPPED, SLEEP_LONG) then
       LogInfo('StartTermServiceEx: stale service image unloaded (forced stop succeeded)')
     else
       LogWarn('StartTermServiceEx: forced pre-start stop did not reach STOPPED; continuing');
-    TermServiceStopIncomplete := False;
   end;
+  TermServiceStopIncomplete := False;
   
   SleepWithUI(SLEEP_MEDIUM);
   LogDebug('Executing SCM start for TermService');
