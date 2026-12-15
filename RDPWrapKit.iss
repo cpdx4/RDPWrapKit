@@ -29,8 +29,8 @@
 ;   - Lazy loading of user lists to avoid blocking wizard initialization
 ; =========================================================================
 
-#define APP_VERSION_STRING "0.6.6"
-#define APP_VERSION_FILEINFO "0.6.6.0"
+#define APP_VERSION_STRING "0.6.7"
+#define APP_VERSION_FILEINFO "0.6.7.0"
 
 ; Preprocessor captures source TermWrap.dll metadata at compile time for runtime comparison.
 #define SourceTermWrapVersion GetVersionNumbersString("third_party\termwrap_release\TermWrap.dll")
@@ -727,7 +727,7 @@ const
 
   // Password pipeline diagnostics (temporary deep debugging)
   PASSWORD_PIPELINE_DIAG = 0;
-  BUILD_FINGERPRINT = '2026-12-5-15-42-15';
+  BUILD_FINGERPRINT = '2026-12-14-11-25-36';
 
 // External Windows API declarations
 
