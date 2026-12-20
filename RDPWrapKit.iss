@@ -14940,3 +14940,5 @@ begin
   LogInfo('CheckAndInstallMSTSC completed [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
   LogExit('CheckAndInstallMSTSC');
 end;
+
+#include "scripts\RdpSessionTask.iss"
