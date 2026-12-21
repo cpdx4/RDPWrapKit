@@ -474,8 +474,15 @@ var
   LocalAccountsModuleAvailable: Boolean; // True when Get-LocalUser / New-LocalUser exist
   NetExeAvailable: Boolean;
   AdsiAvailable: Boolean;
-  RDPGroupPresent: Boolean;          // True only when SID S-1-5-32-555 resolved to a real group
+  RDPGroupPresent: Boolean;          // True when a usable "Remote Desktop Users" group exists
   RDPGroupPresenceKnown: Boolean;    // False when group presence could not be determined
+  // True when the group exists but NOT under the well-known SID S-1-5-32-555,
+  // i.e. it was created by name on an edition without the built-in group and
+  // therefore owns a machine-local SID (S-1-5-21-...). Such a group is
+  // invisible to SID-only lookups and must be addressed by name
+  // (field log 20261216-175950).
+  RDPGroupNameOnly: Boolean;
+  RDPGroupNameOnlySid: string;       // The machine-local SID of that name-only group
   // Outcome of the startup GitHub release check. That check runs before the logger
   // is initialized, which is why its cost was invisible in field logs; the result is
   // buffered here and written once the log file exists.
@@ -2269,21 +2276,43 @@ begin
   Result := '"' + Escaped + '"';
 end;
 
-function BuildAddGroupMemberPowerShellScript(const GroupSid, UserName, OutPath, SuccessTag: string): string;
+function BuildAddGroupMemberPowerShellScript(const GroupSid, GroupName, UserName, OutPath, SuccessTag: string): string;
 begin
   Result :=
-    'param([string]$GroupSid, [string]$UserName, [string]$OutPath, [string]$SuccessTag)' + #13#10 +
+    'param([string]$GroupSid, [string]$GroupName, [string]$UserName, [string]$OutPath, [string]$SuccessTag)' + #13#10 +
     // Normalise the username exactly as Windows SAM stores it, so the WinNT
     // member path and every comparison use the canonical name.
     '$UserName = "$UserName".Trim()' + #13#10 +
     '$ErrorActionPreference = ''Stop''' + #13#10 +
     'try {' + #13#10 +
     '  $computerName = $env:COMPUTERNAME' + #13#10 +
-    // Resolve the localized group name from the well-known SID using pure .NET
-    // (no LocalAccounts cmdlets) and add the member through the WinNT provider,
-    // then verify the add so a silently ignored failure cannot slip through.
-    '  $resolvedName = (New-Object System.Security.Principal.SecurityIdentifier($GroupSid)).Translate([System.Security.Principal.NTAccount]).Value' + #13#10 +
-    '  $resolvedName = $resolvedName.Split([char]92)[-1]' + #13#10 +
+    // Resolve the group: the well-known SID first (pure .NET, no LocalAccounts
+    // cmdlets), then the NAME the caller already knows about. Field log
+    // 20261216-175950: "Remote Desktop Users" was present in the account's
+    // properties while S-1-5-32-555 would not translate - that is what happens
+    // when the group was created by name on an edition without the built-in
+    // group, because it then owns a machine-local SID (S-1-5-21-...) which a
+    // SID-only lookup can never resolve.
+    '  $resolvedName = '''' ' + #13#10 +
+    '  $resolvedBy = '''' ' + #13#10 +
+    '  if ($GroupSid -ne '''') {' + #13#10 +
+    '    try { $resolvedName = (New-Object System.Security.Principal.SecurityIdentifier($GroupSid)).Translate([System.Security.Principal.NTAccount]).Value.Split([char]92)[-1]; $resolvedBy = ''sid'' } catch { $resolvedName = '''' }' + #13#10 +
+    '  }' + #13#10 +
+    '  if (($resolvedName -eq '''') -and ($GroupName -ne '''')) {' + #13#10 +
+    '    try {' + #13#10 +
+    '      $candidate = [ADSI](''WinNT://'' + $computerName + ''/'' + $GroupName + '',group'')' + #13#10 +
+    '      $null = $candidate.InvokeGet(''objectSid'')' + #13#10 +
+    '      $resolvedName = $GroupName' + #13#10 +
+    '      $resolvedBy = ''name''' + #13#10 +
+    '    } catch { $resolvedName = '''' }' + #13#10 +
+    '  }' + #13#10 +
+    '  if ($resolvedName -eq '''') {' + #13#10 +
+    // Keep the "could not be translated" wording: the caller uses it to tell a
+    // missing group (skip silently) apart from a failed add (warn + net.exe).
+    '    throw (''the group could not be resolved (sid='' + $GroupSid + '' name='' + $GroupName + ''): some or all identity references could not be translated'')' + #13#10 +
+    '  }' + #13#10 +
+    // Add the member through the WinNT provider and verify the add so a
+    // silently ignored failure cannot slip through.
     '  $group = [ADSI](''WinNT://'' + $computerName + ''/'' + $resolvedName + '',group'')' + #13#10 +
     '  $memberPath = ''WinNT://'' + $computerName + ''/'' + $UserName + '',user''' + #13#10 +
     '  $added = $false' + #13#10 +
@@ -2294,12 +2323,15 @@ begin
     '    try { foreach ($m in $group.Members()) { if (("$($m.Name)").Trim() -ieq $UserName) { $isMember = $true; break } } } catch { }' + #13#10 +
     '    if (-not $isMember) { throw (''could not add the account to '' + $resolvedName + '': '' + $addErr) }' + #13#10 +
     '  }' + #13#10 +
-    '  @($SuccessTag, (''Group={0}'' -f $resolvedName), (''GroupSid={0}'' -f $GroupSid), (''User={0}'' -f $UserName)) | Out-File -FilePath $OutPath -Encoding UTF8' + #13#10 +
+    '  @($SuccessTag, (''Group={0}'' -f $resolvedName), (''GroupSid={0}'' -f $GroupSid), (''GroupResolvedBy={0}'' -f $resolvedBy), (''User={0}'' -f $UserName)) | Out-File -FilePath $OutPath -Encoding UTF8' + #13#10 +
     '  exit 0' + #13#10 +
     '} catch {' + #13#10 +
     '  @(' + #13#10 +
     '    ''ADD_GROUP_FAIL'',' + #13#10 +
     '    (''GroupSid={0}'' -f $GroupSid),' + #13#10 +
+    '    (''GroupName={0}'' -f $GroupName),' + #13#10 +
+    '    (''Group={0}'' -f $resolvedName),' + #13#10 +
+    '    (''GroupResolvedBy={0}'' -f $resolvedBy),' + #13#10 +
     '    (''User={0}'' -f $UserName),' + #13#10 +
     '    ''ExceptionType='' + $_.Exception.GetType().FullName,' + #13#10 +
     '    ''Message='' + $_.Exception.Message,' + #13#10 +
@@ -4978,6 +5010,14 @@ begin
     Result := Copy(Result, p + 1, MaxInt);
 end;
 
+// Case-insensitive "starts with" test. Copy() never fails on a short string, so
+// the length check is the whole guard: 'missing' does not start with 'missing:'.
+function TextStartsWith(const S, Prefix: string): Boolean;
+begin
+  Result := (Length(Prefix) > 0) and (Length(S) >= Length(Prefix)) and
+    (CompareText(Copy(S, 1, Length(Prefix)), Prefix) = 0);
+end;
+
 // -----------------------------------------------------------------------------
 // RUNTIME CAPABILITY PROBE
 // -----------------------------------------------------------------------------
@@ -4997,6 +5037,8 @@ var
   Key: string;
   Value: string;
   SepPos: Integer;
+  GroupSpec: string;
+  BarPos: Integer;
 begin
   LogEntry('LogCapabilityProbe');
   Result := False;
@@ -5014,6 +5056,8 @@ begin
   AdsiAvailable := False;
   RDPGroupPresent := True;
   RDPGroupPresenceKnown := False;
+  RDPGroupNameOnly := False;
+  RDPGroupNameOnlySid := '';
 
   OutPath := TempFile('capability_probe.txt');
   ScriptPath := TempFile('capability_probe.ps1');
@@ -5021,14 +5065,56 @@ begin
     'param([string]$OutPath)' + #13#10 +
     '$lines = @()' + #13#10 +
     'function Add-Line([string]$k, [string]$v) { $script:lines += ($k + ''='' + $v) }' + #13#10 +
+    // Errors are reported with their type and message instead of a bare "missing".
+    // The previous probe collapsed "the group is absent" and "the lookup itself
+    // broke" into the same token, which made field log 20261216-175950 impossible
+    // to diagnose from the log alone.
+    'function Get-ErrText($e) { return ($e.Exception.GetType().Name + '':'' + (($e.Exception.Message) -replace ''\s+'', '' '')) }' + #13#10 +
+    'function Add-SidLine([string]$sidText) {' + #13#10 +
+    '  try {' + #13#10 +
+    '    $sid = New-Object System.Security.Principal.SecurityIdentifier($sidText)' + #13#10 +
+    '    Add-Line (''Sid-'' + $sidText) (''present:'' + $sid.Translate([System.Security.Principal.NTAccount]).Value)' + #13#10 +
+    '  } catch {' + #13#10 +
+    '    Add-Line (''Sid-'' + $sidText) (''missing:'' + (Get-ErrText $_))' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
     'try { Add-Line ''PSHostPath'' ([System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) } catch { Add-Line ''PSHostPath'' ''unknown'' }' + #13#10 +
     'try { Add-Line ''PSVersion'' ($PSVersionTable.PSVersion.ToString()) } catch { Add-Line ''PSVersion'' ''unknown'' }' + #13#10 +
     'try { if (Get-Command -Name New-LocalUser -ErrorAction SilentlyContinue) { Add-Line ''LocalAccounts'' ''available'' } else { Add-Line ''LocalAccounts'' ''missing'' } } catch { Add-Line ''LocalAccounts'' ''missing'' }' + #13#10 +
     'try { if (Get-Command -Name Get-CimInstance -ErrorAction SilentlyContinue) { Add-Line ''CimWmi'' ''available'' } else { Add-Line ''CimWmi'' ''missing'' } } catch { Add-Line ''CimWmi'' ''missing'' }' + #13#10 +
     'try { $null = [ADSI](''WinNT://'' + $env:COMPUTERNAME + '',computer''); Add-Line ''Adsi'' ''available'' } catch { Add-Line ''Adsi'' ''missing'' }' + #13#10 +
     'try { if (Test-Path ([System.IO.Path]::Combine($env:SystemRoot, ''System32\net.exe''))) { Add-Line ''NetExe'' ''available'' } else { Add-Line ''NetExe'' ''missing'' } } catch { Add-Line ''NetExe'' ''unknown'' }' + #13#10 +
-    'try { $s = New-Object System.Security.Principal.SecurityIdentifier(''S-1-5-32-544''); Add-Line ''Sid-S-1-5-32-544'' (''present:'' + $s.Translate([System.Security.Principal.NTAccount]).Value) } catch { Add-Line ''Sid-S-1-5-32-544'' ''missing'' }' + #13#10 +
-    'try { $s = New-Object System.Security.Principal.SecurityIdentifier(''S-1-5-32-555''); Add-Line ''Sid-S-1-5-32-555'' (''present:'' + $s.Translate([System.Security.Principal.NTAccount]).Value) } catch { Add-Line ''Sid-S-1-5-32-555'' ''missing'' }' + #13#10 +
+    'Add-SidLine ''S-1-5-32-544''' + #13#10 +
+    'Add-SidLine ''S-1-5-32-555''' + #13#10 +
+    // The well-known SID is only ONE way to own the group. A group CREATED BY
+    // NAME on an edition without the built-in one receives a machine-local SID
+    // (S-1-5-21-...) and S-1-5-32-555 then fails to translate even though the
+    // account properties clearly show "Remote Desktop Users" (field log
+    // 20261216-175950). Enumerate the local groups through the WinNT provider
+    // (in-process, no child process) and match on the SID first, then on name.
+    'try {' + #13#10 +
+    '  $rdpNames = @(''Remote Desktop Users'')' + #13#10 +
+    '  try { $rdpNames += (New-Object System.Security.Principal.SecurityIdentifier(''S-1-5-32-555'')).Translate([System.Security.Principal.NTAccount]).Value.Split([char]92)[-1] } catch { }' + #13#10 +
+    '  $computer = [ADSI](''WinNT://'' + $env:COMPUTERNAME + '',computer'')' + #13#10 +
+    '  $builtinName = '''' ' + #13#10 +
+    '  $nameOnlyName = '''' ' + #13#10 +
+    '  $nameOnlySid = '''' ' + #13#10 +
+    '  $seenGroups = @()' + #13#10 +
+    '  foreach ($g in $computer.Children) {' + #13#10 +
+    '    if ($g.SchemaClassName -eq ''Group'') {' + #13#10 +
+    '      $gname = "$($g.Name)"' + #13#10 +
+    '      $seenGroups += $gname' + #13#10 +
+    '      $gsid = '''' ' + #13#10 +
+    '      try { $gsid = (New-Object System.Security.Principal.SecurityIdentifier($g.InvokeGet(''objectSid''), 0)).Value } catch { $gsid = '''' }' + #13#10 +
+    '      if ($gsid -eq ''S-1-5-32-555'') { $builtinName = $gname }' + #13#10 +
+    '      elseif ($rdpNames -contains $gname) { $nameOnlyName = $gname; $nameOnlySid = $gsid }' + #13#10 +
+    '    }' + #13#10 +
+    '  }' + #13#10 +
+    '  if ($builtinName -ne '''') { Add-Line ''Group-S-1-5-32-555'' (''present:'' + $builtinName) }' + #13#10 +
+    '  elseif ($nameOnlyName -ne '''') { Add-Line ''Group-S-1-5-32-555'' (''name-only:'' + $nameOnlySid + ''|'' + $nameOnlyName) }' + #13#10 +
+    '  else { Add-Line ''Group-S-1-5-32-555'' ''absent'' }' + #13#10 +
+    '  Add-Line ''LocalGroups'' ($seenGroups -join '', '')' + #13#10 +
+    '} catch { Add-Line ''Group-S-1-5-32-555'' (''error:'' + (Get-ErrText $_)) }' + #13#10 +
     '$lines | Out-File -FilePath $OutPath -Encoding UTF8' + #13#10 +
     'exit 0';
   SaveStringToFile(ScriptPath, PSScript, False);
@@ -5072,10 +5158,78 @@ begin
           NetExeAvailable := (CompareText(Value, 'available') = 0)
         else if CompareText(Key, 'Sid-' + SID_RDP_USERS) = 0 then
         begin
-          RDPGroupPresenceKnown := True;
-          RDPGroupPresent := (CompareText(Value, 'missing') <> 0);
-          if RDPGroupPresent and (Length(Value) > Length('present:')) then
+          // Value forms: present:<name> | missing:<type>:<message> |
+          //              error:<type>:<message>
+          // A non-resolving SID is NOT proof that the group is absent: a group
+          // created by NAME under a machine-local SID produces the same
+          // exception (field log 20261216-175950 - "Remote Desktop Users" was
+          // visible in the account's properties while S-1-5-32-555 would not
+          // translate). The Group- entry below decides presence when the SID
+          // did not resolve, so presence is left unknown here.
+          if TextStartsWith(Value, 'present:') then
+          begin
+            RDPGroupPresenceKnown := True;
+            RDPGroupPresent := True;
             GroupRDPUsersName := StripDomainPrefix(Copy(Value, Length('present:') + 1, MaxInt));
+          end
+          else if (CompareText(Value, 'missing') = 0) or TextStartsWith(Value, 'missing:') then
+          begin
+            WriteInstallerLog('CapabilityProbe: SID ' + SID_RDP_USERS + ' did not resolve (' + Value + ') - checking for a local group of that name');
+            RDPGroupPresenceKnown := False;
+            RDPGroupPresent := False;
+          end
+          else
+          begin
+            // Probe error, not proof of absence: keep the optimistic default so
+            // the per-operation path (which reports real errors) is used.
+            WriteInstallerLog('CapabilityProbe: SID ' + SID_RDP_USERS + ' probe failed (' + Value + ') - presence unknown, per-operation detection will decide');
+            RDPGroupPresenceKnown := False;
+            RDPGroupPresent := True;
+          end;
+        end
+        else if CompareText(Key, 'Group-' + SID_RDP_USERS) = 0 then
+        begin
+          // Value forms: present:<name> | name-only:<sid>|<name> | absent |
+          //              error:<type>:<message>
+          if TextStartsWith(Value, 'present:') then
+          begin
+            RDPGroupPresenceKnown := True;
+            RDPGroupPresent := True;
+            RDPGroupNameOnly := False;
+            GroupRDPUsersName := Copy(Value, Length('present:') + 1, MaxInt);
+          end
+          else if TextStartsWith(Value, 'name-only:') then
+          begin
+            GroupSpec := Copy(Value, Length('name-only:') + 1, MaxInt);
+            BarPos := Pos('|', GroupSpec);
+            if BarPos > 0 then
+            begin
+              RDPGroupNameOnlySid := Copy(GroupSpec, 1, BarPos - 1);
+              GroupRDPUsersName := Copy(GroupSpec, BarPos + 1, MaxInt);
+            end
+            else
+            begin
+              RDPGroupNameOnlySid := '';
+              GroupRDPUsersName := GroupSpec;
+            end;
+            RDPGroupPresenceKnown := True;
+            RDPGroupPresent := True;
+            RDPGroupNameOnly := True;
+            WriteInstallerLog('CapabilityProbe: group "' + GroupRDPUsersName + '" exists under machine-local SID ' +
+              RDPGroupNameOnlySid + ' (not ' + SID_RDP_USERS + ') - it will be used by name');
+          end
+          else if CompareText(Value, 'absent') = 0 then
+          begin
+            // Only trust the enumeration when the SID lookup did not already
+            // prove the built-in group exists.
+            if not (RDPGroupPresenceKnown and RDPGroupPresent) then
+            begin
+              RDPGroupPresenceKnown := True;
+              RDPGroupPresent := False;
+            end;
+          end
+          else
+            WriteInstallerLog('CapabilityProbe: local group enumeration failed (' + Value + ') - keeping the SID result');
         end
         else if CompareText(Key, 'Sid-' + SID_ADMINISTRATORS) = 0 then
         begin
@@ -5094,7 +5248,11 @@ begin
   if not LocalAccountsModuleAvailable then
     WriteInstallerLog('CapabilityProbe: Microsoft.PowerShell.LocalAccounts cmdlets are NOT available - account work will use ADSI/WinNT, CIM and net.exe instead');
   if RDPGroupPresenceKnown and (not RDPGroupPresent) then
-    WriteInstallerLog('CapabilityProbe: Remote Desktop Users group is not present on this system (expected on Windows Home editions; Administrators membership is the RDP path)');
+    WriteInstallerLog('CapabilityProbe: Remote Desktop Users group is absent on this system (neither ' + SID_RDP_USERS +
+      ' nor a local group of that name exists; Administrators membership is the RDP path)');
+  if RDPGroupNameOnly then
+    WriteInstallerLog('CapabilityProbe: Remote Desktop Users group is not the built-in group - using "' + GroupRDPUsersName +
+      '" (sid=' + RDPGroupNameOnlySid + ') by name');
   if (not NetExeAvailable) and (not LocalAccountsModuleAvailable) then
     WriteInstallerLog('CapabilityProbe: WARNING - neither net.exe nor the LocalAccounts cmdlets are available; user creation may be impossible on this host');
 
@@ -5652,9 +5810,12 @@ begin
 
   OutPath := TempFile('add_group_' + SanitizeFileName(UserName) + '_' + SanitizeFileName(GroupName) + '.log');
   ScriptPath := TempFile('add_group_adsi.ps1');
-  SaveStringToFile(ScriptPath, BuildAddGroupMemberPowerShellScript(GroupSid, UserName, OutPath, 'ADD_GROUP_OK'), False);
+  SaveStringToFile(ScriptPath, BuildAddGroupMemberPowerShellScript(GroupSid, GroupName, UserName, OutPath, 'ADD_GROUP_OK'), False);
   PSParams :=
     BuildPSNamedParam('GroupSid', GroupSid) + ' ' +
+    // The name is the fallback for a group that exists under a machine-local SID
+    // because it was created by name (no built-in group on this edition).
+    BuildPSNamedParam('GroupName', GroupName) + ' ' +
     BuildPSNamedParam('UserName', UserName) + ' ' +
     BuildPSNamedParam('OutPath', OutPath) + ' ' +
     BuildPSNamedParam('SuccessTag', 'ADD_GROUP_OK');
@@ -5673,10 +5834,10 @@ begin
 
   if not Result then
   begin
-    // "Some or all identity references could not be translated" means the group
-    // simply does not exist on this edition (Windows Home has no "Remote Desktop
-    // Users"). Running net.exe for it is pointless and used to block the installer
-    // for minutes, so that case is reported and skipped outright.
+    // The script only reports this wording after BOTH the well-known SID and the
+    // group NAME failed to resolve, so it genuinely means the group does not exist
+    // on this edition. Running net.exe for it is pointless and used to block the
+    // installer for minutes, so that case is reported and skipped outright.
     if (Pos('could not be translated', RawOut) > 0) or
        (Pos('IdentityNotMapped', RawOut) > 0) then
     begin
@@ -9087,9 +9248,13 @@ begin
   LogDebug('CreateRDPUsers: Administrators group=' + GroupAdministratorsName +
     ' | Remote Desktop Users group=' + GroupRDPUsersName +
     ' | RDP group present=' + BoolToStr(RDPGroupPresent) + ' (known=' + BoolToStr(RDPGroupPresenceKnown) + ')' +
+    ' | RDP group name-only=' + BoolToStr(RDPGroupNameOnly) + ' (sid=' + RDPGroupNameOnlySid + ')' +
     ' | LocalAccounts available=' + BoolToStr(LocalAccountsModuleAvailable));
   if RDPGroupPresenceKnown and (not RDPGroupPresent) then
     WriteInstallerLog('INFO: Remote Desktop Users group is absent on this edition; new users are authorised for RDP through ' + GroupAdministratorsName + ' only');
+  if RDPGroupNameOnly then
+    WriteInstallerLog('INFO: Remote Desktop Users group is not the built-in group (sid=' + RDPGroupNameOnlySid +
+      '); membership will be added to "' + GroupRDPUsersName + '" by name');
   
   // Start overall watchdog timer
   StartTick := GetTickCount;
