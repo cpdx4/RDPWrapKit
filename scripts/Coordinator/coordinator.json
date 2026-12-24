@@ -1,0 +1,6 @@
+{
+  "maxCpuPercent": 80,
+  "minAvailableMiB": 2048,
+  "minAvailablePercent": 15,
+  "startupSpacingSeconds": 30
+}
