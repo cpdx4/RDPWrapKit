@@ -141,6 +141,13 @@ procedure WriteInstallerLog(const Msg: string); forward;
 procedure LogSectionHeader(const Title: string); forward;
 procedure LogKeyValue(const KeyName, KeyValue: string); forward;
 function GetLocalizedGroupName(const Sid, Fallback: string): string; forward;
+procedure LogAccountEnvironment; forward;
+procedure ResetAccountStageTrace; forward;
+procedure DumpTextFileToLog(const HeaderText, FilePath: string); forward;
+// Account-operation stage trace (defined with the account helpers below).
+function AccountStageTracePath: string; forward;
+function BuildPSStageInit(const StagePath: string): string; forward;
+procedure DumpAccountStageTrace(const Context: string); forward;
 
 // Logger architecture forward declarations
 function GetThreadIdHex: string; forward;
@@ -470,6 +477,15 @@ var
   // Results of the one-shot environment probe that runs during InitializeWizard.
   // They decide which account-management strategy is safe to use on this host.
   CapabilityProbeDone: Boolean;
+  // Set once an ADSI account/group script has been killed by the watchdog. Field
+  // log 20261225-184105 shows every ADSI *write* script blocking for the full
+  // 90s timeout while read-only ADSI probes finished in seconds, so the remaining
+  // account steps then go straight to net.exe instead of each burning another
+  // PS_TIMEOUT_SCRIPT. Read-only checks keep using ADSI.
+  AdsiHangDetected: Boolean;
+  // Set by RunPSFileTimed so a caller can tell "the script failed" apart from
+  // "the script was killed at the timeout" without changing the signature.
+  LastPSTimedOut: Boolean;
   PowerShellHostPath: string;        // Absolute path of the Windows PowerShell host in use
   LocalAccountsModuleAvailable: Boolean; // True when Get-LocalUser / New-LocalUser exist
   NetExeAvailable: Boolean;
@@ -625,6 +641,10 @@ const
   // never progressed again.
   PS_TIMEOUT_QUERY = 60000;      // GetPSOutput - short read-only PowerShell queries
   PS_TIMEOUT_SCRIPT = 90000;     // generated .ps1 helpers (account/group work)
+  PS_TIMEOUT_ACCOUNT = 150000;   // account/group mutations: locale-dependent ADSI
+                                 // lookups on a slow/degraded host can take far
+                                 // longer than the read-only probes (field log
+                                 // 20261225-184105: every write script hit 90s)
   PS_TIMEOUT_CAPTURE = 120000;   // ExecPSCaptureAll / certificate setup scripts
   PS_TIMEOUT_SIGN = 45000;       // cmd.exe + RdpWrapKitHelper.exe single-file signing
   PS_TIMEOUT_NET = 30000;        // net.exe / sc.exe / reg.exe one-shot helpers
@@ -2284,6 +2304,8 @@ begin
     // member path and every comparison use the canonical name.
     '$UserName = "$UserName".Trim()' + #13#10 +
     '$ErrorActionPreference = ''Stop''' + #13#10 +
+    BuildPSStageInit(AccountStageTracePath) +
+    'Set-RdpStage (''addgroup:start sid='' + $GroupSid + '' name='' + $GroupName + '' user='' + $UserName)' + #13#10 +
     'try {' + #13#10 +
     '  $computerName = $env:COMPUTERNAME' + #13#10 +
     // Resolve the group: the well-known SID first (pure .NET, no LocalAccounts
@@ -2296,6 +2318,7 @@ begin
     '  $resolvedName = '''' ' + #13#10 +
     '  $resolvedBy = '''' ' + #13#10 +
     '  if ($GroupSid -ne '''') {' + #13#10 +
+    '    Set-RdpStage (''addgroup:translate-sid '' + $GroupSid + '' (SID->NTAccount)'')' + #13#10 +
     '    try { $resolvedName = (New-Object System.Security.Principal.SecurityIdentifier($GroupSid)).Translate([System.Security.Principal.NTAccount]).Value.Split([char]92)[-1]; $resolvedBy = ''sid'' } catch { $resolvedName = '''' }' + #13#10 +
     '  }' + #13#10 +
     '  if (($resolvedName -eq '''') -and ($GroupName -ne '''')) {' + #13#10 +
@@ -2313,10 +2336,12 @@ begin
     '  }' + #13#10 +
     // Add the member through the WinNT provider and verify the add so a
     // silently ignored failure cannot slip through.
+    '  Set-RdpStage (''addgroup:bind-group WinNT://'' + $computerName + ''/'' + $resolvedName)' + #13#10 +
     '  $group = [ADSI](''WinNT://'' + $computerName + ''/'' + $resolvedName + '',group'')' + #13#10 +
     '  $memberPath = ''WinNT://'' + $computerName + ''/'' + $UserName + '',user''' + #13#10 +
     '  $added = $false' + #13#10 +
     '  $addErr = '''' ' + #13#10 +
+    '  Set-RdpStage (''addgroup:group.Add '' + $memberPath + '' (can block on SID resolution)'')' + #13#10 +
     '  try { $group.Add($memberPath); $added = $true } catch { $addErr = $_.Exception.Message }' + #13#10 +
     '  if (-not $added) {' + #13#10 +
     '    $isMember = $false' + #13#10 +
@@ -3111,6 +3136,19 @@ begin
     'Set-Content -LiteralPath ''' + MarkerPath + ''' -Value $rdpRc -Encoding ASCII -Force' + #13#10;
 end;
 
+// True for the tag values that identify an ADSI account/group *mutation* script
+// (as opposed to a read-only probe). Only those set AdsiHangDetected on a
+// watchdog timeout: the read-only probes finish in seconds even on the machine
+// whose account writes hang (field log 20261225-184105), so a read-only timeout
+// does not prove that the write path is broken.
+function IsAccountMutationTag(const Tag: string): Boolean;
+begin
+  Result := (Pos('CreateLocalUserViaADSI', Tag) > 0) or
+            (Pos('AddUserToGroupViaADSI', Tag) > 0) or
+            (Pos('DeleteLocalUserViaADSI', Tag) > 0) or
+            (Pos('SetLocalUserEnabledViaADSI', Tag) > 0);
+end;
+
 // Launch PowerShell on a generated .ps1 and wait for it under the watchdog.
 // The script reports its own PID and writes MarkerPath when it is done.
 function ExecPSScriptTracked(const ScriptPath, PSParams, MarkerPath, PidPath, Tag: string;
@@ -3173,7 +3211,7 @@ function RunPSFileTimed(const ScriptPath, PSParams, Tag: string; TimeoutMs: Inte
 var
   OpTick: Cardinal;
   TimedOut: Boolean;
-  RunnerPath, MarkerPath, PidPath, Body, CleanParams: string;
+  RunnerPath, MarkerPath, PidPath, ErrPath, Body, CleanParams: string;
 begin
   LogEntry('RunPSFileTimed');
   OpTick := GetTickCount;
@@ -3193,7 +3231,9 @@ begin
   RunnerPath := TempFile('runner_' + SanitizeFileName(Tag) + '.ps1');
   MarkerPath := TempFile('runner_' + SanitizeFileName(Tag) + '.done');
   PidPath := TempFile('runner_' + SanitizeFileName(Tag) + '.pid');
-  SaveStringToFile(RunnerPath, BuildTrackedPSScript(Body, MarkerPath, PidPath, ''), False);
+  ErrPath := TempFile('runner_' + SanitizeFileName(Tag) + '.err');
+  DeleteFile(ErrPath);
+  SaveStringToFile(RunnerPath, BuildTrackedPSScript(Body, MarkerPath, PidPath, ErrPath), False);
 
   LogDebug('RunPSFileTimed[' + Tag + ']: target=' + ScriptPath +
     ' | timeout=' + IntToStr(TimeoutMs) + 'ms' +
@@ -3202,13 +3242,35 @@ begin
     ResultCode, TimedOut);
   DeleteFile(RunnerPath);
 
+  // Publish the timeout outcome for callers that need to distinguish "the script
+  // failed" from "the script was killed at the limit" (used by the ADSI fallback
+  // logic in CreateRDPUsers).
+  LastPSTimedOut := TimedOut;
+
   if TimedOut then
+  begin
     LogError('RunPSFileTimed[' + Tag + ']: script did not finish within ' + IntToStr(TimeoutMs) +
       'ms and was terminated');
+    // The stage trace is the only evidence a killed script leaves: dump it into
+    // the install log so the exact ADSI call it was blocked inside is visible.
+    DumpAccountStageTrace(Tag + ' (watchdog timeout)');
+    // A killed ADSI write script means the remaining ADSI mutations on this host
+    // will almost certainly block too. Remember it so the caller can go straight
+    // to the net.exe path instead of burning another timeout per step.
+    if IsAccountMutationTag(Tag) then
+      AdsiHangDetected := True;
+  end;
   LogDebug('RunPSFileTimed[' + Tag + ']: finished=' + BoolToStr(Result) +
     ' | exit=' + IntToStr(ResultCode) +
     ' | timedOut=' + BoolToStr(TimedOut) +
     ' [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
+  // Any error the runner caught is evidence even when the script's own output
+  // file was never written (for example a killed child).
+  if FileExists(ErrPath) then
+  begin
+    DumpTextFileToLog('RunPSFileTimed[' + Tag + '] error output', ErrPath);
+    DeleteFile(ErrPath);
+  end;
   LogExit('RunPSFileTimed');
 end;
 
@@ -4049,6 +4111,79 @@ begin
   LogExit('LogSystemInfo');
 end;
 
+// Extra facts that decide whether the WinNT ADSI account/group calls can succeed
+// or silently block. Field log 20261225-184105 shows account writes hanging for
+// the full watchdog limit while read-only ADSI probes finish in seconds, so the
+// log must record the machine's identity backend:
+//   * domain/workgroup membership and the domain name (an ADSI group operation
+//     resolves member SIDs through the identity provider; an unreachable domain
+//     turns that into a multi-minute block),
+//   * LSA Notification Packages (third-party password-filter DLLs run inside
+//     every SAM write and are a classic cause of a hanging SetPassword),
+//   * password policy (a maximum password age conflicts with the never-expiring
+//     accounts the installer creates),
+//   * the antivirus / EDR product names registered with Windows Security Center.
+// Convert a REG_MULTI_SZ value (NUL-separated) into one comma-separated line for
+// the install log.
+function MultiStringToText(const S: string): string;
+var
+  i: Integer;
+  c: Char;
+begin
+  Result := '';
+  for i := 1 to Length(S) do
+  begin
+    c := S[i];
+    if c = #0 then
+    begin
+      if (Result <> '') and (Result[Length(Result)] <> ',') then
+        Result := Result + ', ';
+    end
+    else if c >= ' ' then
+      Result := Result + c;
+  end;
+  Result := Trim(Result);
+  if Result = '' then
+    Result := '(empty)';
+end;
+
+procedure LogAccountEnvironment;
+var
+  PartOfDomain: Boolean;
+  DomainName: string;
+  PackageList: string;
+  MaxPwAge: Cardinal;
+begin
+  LogEntry('LogAccountEnvironment');
+
+  // --- domain / workgroup membership --------------------------------------
+  DomainName := '';
+  PartOfDomain := RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\Tcpip\Parameters',
+    'Domain', DomainName) and (DomainName <> '');
+  if PartOfDomain then
+    LogWarn('AccountEnv: machine is joined to domain "' + DomainName + '" - the WinNT ADSI ' +
+      'provider resolves group members through the domain controller; an unreachable DC ' +
+      'blocks every add/remove, so this is a candidate cause for the ADSI watchdog timeouts')
+  else
+    LogInfo('AccountEnv: machine is not domain-joined (workgroup, local SAM only)');
+
+  // --- password policy ----------------------------------------------------
+  MaxPwAge := SafeRegDword(HKLM, 'SYSTEM\CurrentControlSet\Services\Netlogon\Parameters',
+    'MaximumPasswordAge', 0);
+  LogInfo('AccountEnv: MaximumPasswordAge=' + IntToStr(MaxPwAge) + ' (0 = unset, 42 = default)');
+
+  // --- LSA Notification Packages (password filters) -----------------------
+  PackageList := '';
+  if RegQueryMultiStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control\Lsa',
+    'Notification Packages', PackageList) then
+    LogWarn('AccountEnv: LSA Notification Packages present (' + MultiStringToText(PackageList) +
+      ') - a third-party password filter runs inside every SAM password write and can block it')
+  else
+    LogInfo('AccountEnv: LSA Notification Packages not present (no password filter installed)');
+
+  LogExit('LogAccountEnvironment');
+end;
+
 function GetTimestampString: string;
 var
   ST: SYSTEMTIME;
@@ -4750,6 +4885,7 @@ begin
   end;
   LogSectionHeader('ENVIRONMENT SNAPSHOT');
   LogSystemInfo;
+  LogAccountEnvironment;
   LogInfo('Logger initialized: PID=0x' + GetProcessIdHex + ' TID=0x' + GetThreadIdHex);
   // Report the startup release check outcome here: it runs before this log file
   // exists, so it would otherwise leave no trace at all.
@@ -5114,7 +5250,34 @@ begin
     '  elseif ($nameOnlyName -ne '''') { Add-Line ''Group-S-1-5-32-555'' (''name-only:'' + $nameOnlySid + ''|'' + $nameOnlyName) }' + #13#10 +
     '  else { Add-Line ''Group-S-1-5-32-555'' ''absent'' }' + #13#10 +
     '  Add-Line ''LocalGroups'' ($seenGroups -join '', '')' + #13#10 +
+    // Full member list of the RDP-authorising groups: a stale/orphaned member
+    // (deleted domain account, unresolvable SID) makes the WinNT group.Add /
+    // members enumeration block on SID resolution - one plausible cause of the
+    // ADSI watchdog timeouts. Logging the members makes that visible.
+    '  $adminName = '''' ' + #13#10 +
+    '  try { $adminName = (New-Object System.Security.Principal.SecurityIdentifier(''S-1-5-32-544'')).Translate([System.Security.Principal.NTAccount]).Value.Split([char]92)[-1] } catch { }' + #13#10 +
+    '  foreach ($gn in @($builtinName, $nameOnlyName, $adminName)) {' + #13#10 +
+    '    if ([string]::IsNullOrEmpty($gn)) { continue }' + #13#10 +
+    '    try {' + #13#10 +
+    '      $g = [ADSI](''WinNT://'' + $env:COMPUTERNAME + ''/'' + $gn + '',group'')' + #13#10 +
+    '      $names = @()' + #13#10 +
+    '      foreach ($m in $g.Members()) { $names += "$($m.Name)" }' + #13#10 +
+    '      Add-Line (''Members-'' + $gn) ($names -join '', '')' + #13#10 +
+    '    } catch { Add-Line (''Members-'' + $gn) (''error:'' + (Get-ErrText $_)) }' + #13#10 +
+    '  }' + #13#10 +
     '} catch { Add-Line ''Group-S-1-5-32-555'' (''error:'' + (Get-ErrText $_)) }' + #13#10 +
+    // Workgroup/domain context: an unreachable DC makes ADSI group/member calls
+    // block for minutes, which is exactly the 90s watchdog signature.
+    'try { Add-Line ''Domain'' ([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().DomainName) } catch { Add-Line ''Domain'' ''unknown'' }' + #13#10 +
+    'try { Add-Line ''LsaNotificationPackages'' ((Get-ItemProperty -Path ''HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'' -Name ''Notification Packages'' -ErrorAction SilentlyContinue).''Notification Packages'' -join '','') } catch { Add-Line ''LsaNotificationPackages'' ''unreadable'' }' + #13#10 +
+    // Installed antivirus/EDR products: security software that hooks the SAM or
+    // suspends a script host is the other classic cause of an ADSI call blocking
+    // until the watchdog kills it.
+    'try {' + #13#10 +
+    '  $avNames = @()' + #13#10 +
+    '  try { foreach ($av in (Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct -ErrorAction Stop)) { if ($av.displayName) { $avNames += $av.displayName } } } catch { }' + #13#10 +
+    '  if ($avNames.Count -eq 0) { Add-Line ''AntivirusProducts'' ''none reported by SecurityCenter2'' } else { Add-Line ''AntivirusProducts'' ($avNames -join '', '') }' + #13#10 +
+    '} catch { Add-Line ''AntivirusProducts'' ''unknown'' }' + #13#10 +
     '$lines | Out-File -FilePath $OutPath -Encoding UTF8' + #13#10 +
     'exit 0';
   SaveStringToFile(ScriptPath, PSScript, False);
@@ -5403,6 +5566,105 @@ begin
     Result := 'no detailed reason was reported by PowerShell';
 end;
 
+// -----------------------------------------------------------------------------
+// ACCOUNT-OPERATION STAGE TRACE
+// -----------------------------------------------------------------------------
+// Field log 20261225-184105 could not say WHERE the ADSI scripts hung: the
+// watchdog killed them, so they never reached their "catch"/"exit" blocks and
+// wrote no output file at all. The helper below is written at the top of every
+// account/group script and states which ADSI call it is inside at the moment of
+// the hang, in a file that is opened, written and closed for every line:
+//
+//   * the installer dumps it when the watchdog kills the child, and
+//   * its final state is copied to the desktop when the run fails (so solo
+//     users who never press "Show Install Log" still have the evidence).
+//
+// The path comes from compilations-level {userappdata} and never changes, so
+// the copy can be made without passing a new parameter to the scripts.
+function AccountStageTracePath: string;
+begin
+  Result := ExpandConstant('{userappdata}\RDPWrapKit\account_stage_trace.log');
+end;
+
+// Make sure the trace directory exists: Add-Content inside the scripts is
+// best-effort (wrapped in try/catch) and would silently write nothing when the
+// folder is missing.
+procedure EnsureAccountStageTraceDir;
+var
+  Dir: string;
+begin
+  Dir := ExpandConstant('{userappdata}\RDPWrapKit');
+  if not DirExists(Dir) then
+    ForceDirectories(Dir);
+end;
+
+// PowerShell helper injected into every ADSI account/group script. Uses the
+// WinNT provider directly (the provider field logs show working here) so its
+// own error handling cannot hide the operation under test.
+function BuildPSStageHelper(const StagePath: string): string;
+begin
+  Result :=
+    '$__stagePath = ''' + PSSingleQuote(StagePath) + '''' + #13#10 +
+    'function Set-RdpStage([string]$stage) {' + #13#10 +
+    '  try {' + #13#10 +
+    '    $line = (Get-Date -Format ''HH:mm:ss.fff'') + '' '' + $PID + '' '' + $stage + '' (machine='' + $env:COMPUTERNAME + '', domain='' + $env:USERDOMAIN + '')''' + #13#10 +
+    '    Add-Content -LiteralPath $__stagePath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue' + #13#10 +
+    '  } catch { }' + #13#10 +
+    '}' + #13#10;
+end;
+
+function BuildPSStageInit(const StagePath: string): string;
+begin
+  // Stage lines are APPENDED across every account/group script of one installer
+  // run, so the complete sequence of a user's setup survives a kill. The first
+  // script of the run truncates the file via the installer (ResetAccountStageTrace
+  // in CreateRDPUsers); the previous run's lines can therefore never be confused
+  // with this one.
+  Result := BuildPSStageHelper(StagePath);
+end;
+
+// Empty the trace once per installer run (called from CreateRDPUsers before the
+// first account script executes).
+procedure ResetAccountStageTrace;
+begin
+  EnsureAccountStageTraceDir;
+  DeleteFile(AccountStageTracePath);
+  LogDebug('StageTrace: reset ' + AccountStageTracePath);
+end;
+
+// Log the trace contents and keep them for the failure report (the desktop copy
+// is what a user who never presses "Show Install Log" will find).
+procedure DumpAccountStageTrace(const Context: string);
+var
+  TracePath, DestDir, DestPath: string;
+begin
+  TracePath := AccountStageTracePath;
+  if not FileExists(TracePath) then
+  begin
+    LogDebug('StageTrace[' + Context + ']: no trace file at ' + TracePath);
+    exit;
+  end;
+  LogInfo('StageTrace[' + Context + ']: ' + TracePath);
+  DumpTextFileToLog('StageTrace[' + Context + ']', TracePath);
+  try
+    // GetInteractiveDesktop resolves the desktop of the user who LAUNCHED the
+    // installer, which is not necessarily the elevated account running Setup.
+    DestDir := GetInteractiveDesktop + '\RDPWrapKit_DebugLogs';
+    if DirExists(DestDir) or CreateDir(DestDir) then
+    begin
+      // One fixed name: repeated dumps (one per watchdog timeout) overwrite it,
+      // so the user always finds exactly one trace file to attach to a report.
+      DestPath := DestDir + '\account_stage_trace.log';
+      if CopyFile(TracePath, DestPath, False) then
+        LogInfo('StageTrace[' + Context + ']: saved copy to ' + DestPath)
+      else
+        LogWarn('StageTrace[' + Context + ']: failed to save desktop copy for ' + TracePath);
+    end;
+  except
+    LogWarn('StageTrace[' + Context + ']: desktop copy failed');
+  end;
+end;
+
 // --- Account creation / password reset through ADSI -------------------------
 // Success tags: ADSI_CREATE_OK (new account) or ADSI_SETPASSWORD_OK (existing).
 function BuildCreateLocalUserPowerShellScript: string;
@@ -5412,8 +5674,11 @@ begin
     // Normalise the username exactly as Windows SAM stores it.
     '$UserName = "$UserName".Trim()' + #13#10 +
     '$ErrorActionPreference = ''Stop''' + #13#10 +
+    BuildPSStageInit(AccountStageTracePath) +
+    'Set-RdpStage ''create:start''' + #13#10 +
     'try {' + #13#10 +
     '  $computerName = $env:COMPUTERNAME' + #13#10 +
+    '  Set-RdpStage ''create:bind-computer (WinNT provider, enumerating children)''' + #13#10 +
     '  $computer = [ADSI](''WinNT://'' + $computerName + '',computer'')' + #13#10 +
     '  $user = $null' + #13#10 +
     '  foreach ($child in $computer.Children) {' + #13#10 +
@@ -5421,34 +5686,44 @@ begin
     '  }' + #13#10 +
     '  $created = $false' + #13#10 +
     '  if ($null -eq $user) {' + #13#10 +
+    '    Set-RdpStage ''create:Create(user) calling computer.Create''' + #13#10 +
     '    $user = $computer.Create(''user'', $UserName)' + #13#10 +
     '    try {' + #13#10 +
+    '      Set-RdpStage ''create:new-account SetPassword/SetInfo (attempt 1)''' + #13#10 +
     '      $user.SetPassword($Password)' + #13#10 +
     '      $user.SetInfo()' + #13#10 +
     '    } catch {' + #13#10 +
+    '      Set-RdpStage ''create:new-account SetPassword/SetInfo (attempt 2, after error)''' + #13#10 +
     '      $user.SetInfo()' + #13#10 +
     '      $user.SetPassword($Password)' + #13#10 +
     '      $user.SetInfo()' + #13#10 +
     '    }' + #13#10 +
     '    $created = $true' + #13#10 +
     '  } else {' + #13#10 +
+    '    Set-RdpStage ''create:existing-account SetPassword/SetInfo''' + #13#10 +
     '    $user.SetPassword($Password)' + #13#10 +
     '    $user.SetInfo()' + #13#10 +
     '  }' + #13#10 +
+    '  Set-RdpStage ''create:reopen-account + read UserFlags''' + #13#10 +
     '  $user = [ADSI](''WinNT://'' + $computerName + ''/'' + $UserName + '',user'')' + #13#10 +
     '  $flags = [int]$user.UserFlags.Value' + #13#10 +
     // 0x10000 = ADS_UF_DONT_EXPIRE_PASSWD, ~0x2 = clear ADS_UF_ACCOUNTDISABLE
     '  $flags = $flags -bor 0x10000' + #13#10 +
     '  $flags = $flags -band (-bnot 0x2)' + #13#10 +
     '  $user.UserFlags.Value = $flags' + #13#10 +
+    '  Set-RdpStage ''create:UserFlags SetInfo (enable + password never expires)''' + #13#10 +
     '  $user.SetInfo()' + #13#10 +
+    '  Set-RdpStage ''create:reopen-account + set PasswordExpired=0''' + #13#10 +
     '  $user = [ADSI](''WinNT://'' + $computerName + ''/'' + $UserName + '',user'')' + #13#10 +
     '  $user.PasswordExpired = 0' + #13#10 +
+    '  Set-RdpStage ''create:PasswordExpired SetInfo''' + #13#10 +
     '  $user.SetInfo()' + #13#10 +
     '  if ($created) { @(''ADSI_CREATE_OK'', (''User='' + $UserName)) | Out-File -FilePath $OutPath -Encoding UTF8 }' + #13#10 +
     '  else { @(''ADSI_SETPASSWORD_OK'', (''User='' + $UserName)) | Out-File -FilePath $OutPath -Encoding UTF8 }' + #13#10 +
+    '  Set-RdpStage ''create:done''' + #13#10 +
     '  exit 0' + #13#10 +
     '} catch {' + #13#10 +
+    '  Set-RdpStage (''create:EXCEPTION '' + $_.Exception.Message)' + #13#10 +
     '  @(' + #13#10 +
     '    ''ADSI_USER_FAIL'',' + #13#10 +
     '    (''User='' + $UserName),' + #13#10 +
@@ -5547,13 +5822,18 @@ begin
     // the member enumeration compare against the canonical name.
     '$UserName = "$UserName".Trim()' + #13#10 +
     '$ErrorActionPreference = ''Stop''' + #13#10 +
+    BuildPSStageInit(AccountStageTracePath) +
+    'Set-RdpStage (''membership:start group='' + $GroupName + '' user='' + $UserName)' + #13#10 +
     'try {' + #13#10 +
     '  $computerName = $env:COMPUTERNAME' + #13#10 +
+    '  Set-RdpStage (''membership:bind-group WinNT://'' + $computerName + ''/'' + $GroupName)' + #13#10 +
     '  $group = [ADSI](''WinNT://'' + $computerName + ''/'' + $GroupName + '',group'')' + #13#10 +
     '  $memberPath = ''WinNT://'' + $computerName + ''/'' + $UserName + '',user''' + #13#10 +
     '  $found = $false' + #13#10 +
+    '  Set-RdpStage (''membership:group.IsMember '' + $memberPath)' + #13#10 +
     '  try { if ($group.IsMember($memberPath)) { $found = $true } } catch { }' + #13#10 +
     '  if (-not $found) {' + #13#10 +
+    '    Set-RdpStage (''membership:group.Members enumeration (can block on SID resolution)'')' + #13#10 +
     '    try { foreach ($m in $group.Members()) { if (("$($m.Name)").Trim() -ieq $UserName) { $found = $true; break } } } catch { }' + #13#10 +
     '  }' + #13#10 +
     '  if ($found) {' + #13#10 +
@@ -5687,6 +5967,17 @@ begin
   LogEntry('CreateLocalUserViaADSI');
   Result := False;
   ErrorText := '';
+  // An earlier ADSI mutation already wedged until the watchdog killed it. On that
+  // host every ADSI write blocks for the full timeout (field log 20261225-184105),
+  // so go straight to the caller's net.exe fallback instead of burning another
+  // PS_TIMEOUT_ACCOUNT on a call that cannot complete.
+  if AdsiHangDetected then
+  begin
+    ErrorText := 'ADSI skipped: an earlier ADSI account operation on this host timed out';
+    LogWarn('CreateLocalUserViaADSI: ADSI bypassed for ' + UserName + ' (AdsiHangDetected)');
+    LogExit('CreateLocalUserViaADSI');
+    exit;
+  end;
   OutPath := TempFile('user_adsi_' + SanitizeFileName(UserName) + '.log');
   ScriptPath := TempFile('create_local_user_adsi.ps1');
   SaveStringToFile(ScriptPath, BuildCreateLocalUserPowerShellScript, False);
@@ -5695,7 +5986,7 @@ begin
     BuildPSNamedParam('Password', Password) + ' ' +
     BuildPSNamedParam('OutPath', OutPath);
   WriteInstallerLog('PowerShell File: ' + ScriptPath + ' ' + MaskPasswordsInString(PSParams));
-  RunPSFileTimed(ScriptPath, PSParams, 'CreateLocalUserViaADSI', PS_TIMEOUT_SCRIPT, ResultCode);
+  RunPSFileTimed(ScriptPath, PSParams, 'CreateLocalUserViaADSI', PS_TIMEOUT_ACCOUNT, ResultCode);
   DeleteFile(ScriptPath);
 
   Tag := ReadOutputTag(OutPath, 'ADSI_CREATE_OK');
@@ -5705,7 +5996,12 @@ begin
   if Result and (Pos('ADSI_CREATE_OK', Tag) = 0) then
     LogWarn('CreateLocalUserViaADSI: user ' + UserName + ' already existed; its password was reset');
   if not Result then
-    ErrorText := ExtractOutputDetail(OutPath);
+  begin
+    if LastPSTimedOut then
+      ErrorText := 'the ADSI script was terminated by the watchdog after ' + IntToStr(PS_TIMEOUT_ACCOUNT) + 'ms'
+    else
+      ErrorText := ExtractOutputDetail(OutPath);
+  end;
   DumpOutputFileToLog('CreateLocalUserViaADSI', OutPath);
 
   LogDebug('CreateLocalUserViaADSI: user=' + UserName + ' exit=' + IntToStr(ResultCode) + ' success=' + BoolToStr(Result));
@@ -5721,6 +6017,13 @@ begin
   LogEntry('SetLocalUserEnabledViaADSI');
   Result := False;
   ErrorText := '';
+  if AdsiHangDetected then
+  begin
+    ErrorText := 'ADSI skipped: an earlier ADSI account operation on this host timed out';
+    LogWarn('SetLocalUserEnabledViaADSI: ADSI bypassed for ' + UserName + ' (AdsiHangDetected)');
+    LogExit('SetLocalUserEnabledViaADSI');
+    exit;
+  end;
   OutPath := TempFile('user_state_' + SanitizeFileName(UserName) + '.log');
   ScriptPath := TempFile('set_local_user_state.ps1');
   SaveStringToFile(ScriptPath, BuildSetLocalUserStateScript, False);
@@ -5728,7 +6031,7 @@ begin
     BuildPSNamedParam('UserName', UserName) + ' ' +
     BuildPSNamedParam('Enable', BoolToIntStr(Enable)) + ' ' +
     BuildPSNamedParam('OutPath', OutPath);
-  RunPSFileTimed(ScriptPath, PSParams, 'SetLocalUserEnabledViaADSI', PS_TIMEOUT_SCRIPT, ResultCode);
+  RunPSFileTimed(ScriptPath, PSParams, 'SetLocalUserEnabledViaADSI', PS_TIMEOUT_ACCOUNT, ResultCode);
   DeleteFile(ScriptPath);
 
   Tag := ReadOutputTag(OutPath, 'SET_USER_STATE_OK');
@@ -5750,11 +6053,18 @@ begin
   LogEntry('DeleteLocalUserViaADSI');
   Result := False;
   ErrorText := '';
+  if AdsiHangDetected then
+  begin
+    ErrorText := 'ADSI skipped: an earlier ADSI account operation on this host timed out';
+    LogWarn('DeleteLocalUserViaADSI: ADSI bypassed for ' + UserName + ' (AdsiHangDetected)');
+    LogExit('DeleteLocalUserViaADSI');
+    exit;
+  end;
   OutPath := TempFile('user_delete_' + SanitizeFileName(UserName) + '.log');
   ScriptPath := TempFile('delete_local_user.ps1');
   SaveStringToFile(ScriptPath, BuildDeleteLocalUserPowerShellScript, False);
   PSParams := BuildPSNamedParam('UserName', UserName) + ' ' + BuildPSNamedParam('OutPath', OutPath);
-  RunPSFileTimed(ScriptPath, PSParams, 'DeleteLocalUserViaADSI', PS_TIMEOUT_SCRIPT, ResultCode);
+  RunPSFileTimed(ScriptPath, PSParams, 'DeleteLocalUserViaADSI', PS_TIMEOUT_ACCOUNT, ResultCode);
   DeleteFile(ScriptPath);
 
   Tag := ReadOutputTag(OutPath, 'ADSI_DELETE_OK');
@@ -5808,6 +6118,31 @@ begin
   Result := False;
   ErrorText := '';
 
+  if AdsiHangDetected then
+  begin
+    // Report the same shape as a failed ADSI add so the existing net.exe fallback
+    // below runs immediately instead of waiting out another timeout.
+    ErrorText := 'ADSI skipped: an earlier ADSI account operation on this host timed out';
+    LogWarn('AddUserToGroupViaADSI: ADSI bypassed for group=' + GroupName + ' user=' + UserName +
+      '; going straight to net.exe');
+    if RunNetHiddenCapture('localgroup ' + QuoteExeArg(GroupName) + ' ' + QuoteExeArg(UserName) + ' /add',
+      'addgroup_' + UserName) <> 0 then
+    begin
+      LogWarn('AddUserToGroupViaADSI: net.exe add also failed for group=' + GroupName + ' user=' + UserName);
+      LogExit('AddUserToGroupViaADSI');
+      exit;
+    end;
+    Result := ValidateGroupMembership(GroupName, UserName);
+    if Result then
+      ErrorText := ''
+    else
+      ErrorText := 'the account does not appear in the group after the add';
+    LogDebug('AddUserToGroupViaADSI: direct net.exe path group=' + GroupName + ' user=' + UserName +
+      ' result=' + BoolToStr(Result));
+    LogExit('AddUserToGroupViaADSI');
+    exit;
+  end;
+
   OutPath := TempFile('add_group_' + SanitizeFileName(UserName) + '_' + SanitizeFileName(GroupName) + '.log');
   ScriptPath := TempFile('add_group_adsi.ps1');
   SaveStringToFile(ScriptPath, BuildAddGroupMemberPowerShellScript(GroupSid, GroupName, UserName, OutPath, 'ADD_GROUP_OK'), False);
@@ -5819,7 +6154,7 @@ begin
     BuildPSNamedParam('UserName', UserName) + ' ' +
     BuildPSNamedParam('OutPath', OutPath) + ' ' +
     BuildPSNamedParam('SuccessTag', 'ADD_GROUP_OK');
-  RunPSFileTimed(ScriptPath, PSParams, 'AddUserToGroupViaADSI', PS_TIMEOUT_SCRIPT, ResultCode);
+  RunPSFileTimed(ScriptPath, PSParams, 'AddUserToGroupViaADSI', PS_TIMEOUT_ACCOUNT, ResultCode);
   DeleteFile(ScriptPath);
 
   Tag := ReadOutputTag(OutPath, 'ADD_GROUP_OK');
@@ -7573,7 +7908,8 @@ begin
     DlgBody.WordWrap := True;
     DlgBody.Caption := FailNames + #13#10 +
       'No RDP shortcut was created for these accounts, and anything that could ' +
-      'not be cleaned up was disabled so it cannot be used to sign in.';
+      'not be cleaned up was disabled so it cannot be used to sign in.' + #13#10#13#10 +
+      'An account-operation trace was saved to ' + AccountStageTracePath;
     DlgBody.AutoSize := True;
     DlgBody.Update;
     DlgY := DlgBody.Top + DlgBody.Height + ScaleY(14);
@@ -9231,6 +9567,10 @@ var
   GroupErr: string;
   TempPw: string;
   AccountRemoved: Boolean;
+  NetCreateRc: Integer;
+  AccountPreExisted: Boolean;
+  CreatedInThisRun: Boolean;
+  StageTick: Cardinal;
 begin
   LogEntry('CreateRDPUsers');
   // Make sure the one-shot capability probe has run (it also runs during
@@ -9258,6 +9598,9 @@ begin
   
   // Start overall watchdog timer
   StartTick := GetTickCount;
+  // Clear the ADSI stage trace left by any previous installer run, so the trace
+  // written during this run contains only this run's account operations.
+  ResetAccountStageTrace;
   LogInfo('Starting CreateRDPUsers for ' + IntToStr(UsersList.Count) + ' users | Timeout=' + IntToStr(USERS_OVERALL_TIMEOUT) + 'ms');
 
   // Simulation toggle: inject a fake failure so the Finish-page error dialog
@@ -9319,15 +9662,31 @@ begin
     // New-LocalUser), which is missing on a growing number of Windows builds, and it
     // avoids every cmd.exe quoting trap - making it the most reliable path here.
     CreateErr := '';
+    CreatedInThisRun := False;
+    AccountPreExisted := False;
+    StageTick := GetTickCount;
+    WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: ADSI create/reset starting');
     if CreateLocalUserViaADSI(UserName, Password, CreateErr) then
-      LogInfo('User account created/reset via ADSI for ' + UserName)
+    begin
+      CreatedInThisRun := True;
+      LogInfo('User account created/reset via ADSI for ' + UserName + ' [stage ' + IntToStr(GetTickCount - StageTick) + 'ms]')
+    end
     else
     begin
+      WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: ADSI create/reset FAILED after ' +
+        IntToStr(GetTickCount - StageTick) + 'ms; falling back to net.exe');
       WriteInstallerLog('WARNING: ADSI user creation failed for ' + UserName + ' (' + CreateErr + '); falling back to net.exe');
       UserCreatePath := 'NET';
 
-      if UserExistsLocal(UserName) then
-        LogWarn('User ' + UserName + ' already exists on this system; the net.exe fallback will reset its password');
+      // An account that already exists when the fallback starts was created by the
+      // ADSI step just before the watchdog killed it: the wizard refuses to continue
+      // when the name exists, so it cannot be a pre-existing account. Field log
+      // 20261225-184105 is exactly this case - the ADSI child timed out at 90s, then
+      // "net user /add" returned 2 / "The account already exists" while the entered
+      // password authenticated. That must be treated as success, not as a failure.
+      AccountPreExisted := UserExistsLocal(UserName);
+      if AccountPreExisted then
+        WriteInstallerLog('INFO: account ' + UserName + ' exists after the ADSI step; the net.exe fallback will only reset its password');
 
       // Set system-wide maximum password age to unlimited so that already issued
       // passwords do not expire. With /expires:never below the account itself also
@@ -9339,36 +9698,100 @@ begin
       // account can ever be left behind if this run is interrupted between steps.
       TempPw := GenerateRandomPassword;
       RegisterLoggerSecret(TempPw);
-      NetRc := RunNetHiddenCapture('user ' + QuoteExeArg(UserName) + ' ' + QuoteExeArg(TempPw) + ' /add /fullname:' + QuoteExeArg(UserName) + ' /expires:never', 'create_' + UserName);
-      if NetRc = 0 then
+      NetCreateRc := RunNetHiddenCapture('user ' + QuoteExeArg(UserName) + ' ' + QuoteExeArg(TempPw) + ' /add /fullname:' + QuoteExeArg(UserName) + ' /expires:never', 'create_' + UserName);
+      if NetCreateRc = 0 then
       begin
-        NetRc := RunNetHiddenCapture('user ' + QuoteExeArg(UserName) + ' ' + QuoteExeArg(Password), 'setpwd_' + UserName);
-        if NetRc <> 0 then
-        begin
-          FailureReason := 'the account password could not be applied';
-          WriteInstallerLog('WARNING: NET user password set failed for ' + UserName + '; removing the partial account');
-          NetRc := RunNetHiddenCapture('user ' + QuoteExeArg(UserName) + ' /delete', 'del_' + UserName);
-          if (NetRc <> 0) or UserExistsLocal(UserName) then
-          begin
-            WriteInstallerLog('ERROR: NET user delete did not remove ' + UserName + '; trying an ADSI deletion');
-            if not DeleteLocalUserViaADSI(UserName, CreateErr) then
-            begin
-              FailureReason := 'the partial account could not be removed';
-              DisableLocalUserAccount(UserName);
-            end;
-          end;
-        end;
+        CreatedInThisRun := True;
+        AccountPreExisted := False;
+      end
+      else if NetCreateRc = 2 then
+      begin
+        // NERR_UserExists = 2 ("NET HELPMSG 2224: The account already exists").
+        // Not a creation failure: the ADSI step created the account and only the
+        // watchdog kill prevented it from reporting that. Treat it as created and
+        // fall through to the password set so the account matches the input.
+        AccountPreExisted := True;
+        WriteInstallerLog('INFO: net user /add reported that ' + UserName +
+          ' already exists (exit=' + IntToStr(NetCreateRc) +
+          '); the account is treated as created by the ADSI step');
+      end
+      else if AccountPreExisted then
+      begin
+        // Non-zero exit for an account that already existed before this net.exe
+        // attempt: never report it as a creation failure.
+        WriteInstallerLog('INFO: net user /add for the existing account ' + UserName +
+          ' returned exit=' + IntToStr(NetCreateRc) + '; continuing with the password set');
+      end
+      else if UserExistsLocal(UserName) then
+      begin
+        // Last chance to detect a partially successful ADSI run whose exit code was
+        // not 2 (localised net.exe output still returns 2, but a wrapper or group
+        // policy can surface another code).
+        AccountPreExisted := True;
+        WriteInstallerLog('INFO: ' + UserName + ' exists after net user /add returned exit=' +
+          IntToStr(NetCreateRc) + '; treating it as created by the ADSI step');
       end
       else
         FailureReason := 'net.exe could not create the local account';
+
+      if FailureReason = '' then
+      begin
+        NetRc := RunNetHiddenCapture('user ' + QuoteExeArg(UserName) + ' ' + QuoteExeArg(Password), 'setpwd_' + UserName);
+        if NetRc = 0 then
+        begin
+          // Make the account usable even when the ADSI step died midway: ADSI sets
+          // the enable flag and the non-expiring flag in separate SetInfo calls, so
+          // an interrupted script can leave the account disabled. Re-assert both
+          // through the net.exe path that is proven to work on this machine.
+          RunNetHiddenCapture('user ' + QuoteExeArg(UserName) + ' /active:yes', 'active_' + UserName);
+          RunNetHiddenCapture('user ' + QuoteExeArg(UserName) + ' /expires:never', 'expires_' + UserName);
+        end
+        else
+        begin
+          FailureReason := 'the account password could not be applied';
+          WriteInstallerLog('WARNING: NET user password set failed for ' + UserName + '; removing the partial account');
+          // Only remove an account this run created. An account that existed
+          // before the installer touched it belongs to the user and must never be
+          // deleted by us; it is only reported.
+          if CreatedInThisRun then
+          begin
+            NetRc := RunNetHiddenCapture('user ' + QuoteExeArg(UserName) + ' /delete', 'del_' + UserName);
+            if (NetRc <> 0) or UserExistsLocal(UserName) then
+            begin
+              WriteInstallerLog('ERROR: NET user delete did not remove ' + UserName + '; trying an ADSI deletion');
+              if not DeleteLocalUserViaADSI(UserName, CreateErr) then
+              begin
+                FailureReason := 'the partial account could not be removed';
+                DisableLocalUserAccount(UserName);
+              end;
+            end;
+          end
+          else
+            WriteInstallerLog('WARNING: ' + UserName + ' existed before the net.exe fallback and was left untouched');
+        end;
+      end;
     end;
 
     // Verify the credential BEFORE group membership or a shortcut is created, so a
     // shortcut can never point at a password that does not work.
+    StageTick := GetTickCount;
     CredentialMatchesEnteredPassword := ValidateLocalCredential(UserName, Password);
     WriteInstallerLog('PASSWORD_DIAG [POST_CREATE_CREDENTIAL_TEST] user=' + UserName +
       ' | method=' + UserCreatePath +
-      ' | enteredPasswordValid=' + BoolToStr(CredentialMatchesEnteredPassword));
+      ' | enteredPasswordValid=' + BoolToStr(CredentialMatchesEnteredPassword) +
+      ' | [stage ' + IntToStr(GetTickCount - StageTick) + 'ms]');
+
+    // A create-step failure flag must never outlive a successful credential check:
+    // when the entered password authenticates the account is real and usable, so a
+    // stale reason (for example "net.exe could not create the local account" after
+    // an ADSI step that created the account and was killed by the watchdog) would
+    // report a working account as failed and skip its shortcut.
+    if CredentialMatchesEnteredPassword and (FailureReason <> '') then
+    begin
+      WriteInstallerLog('INFO: clearing create-step failure "' + FailureReason + '" for ' + UserName +
+        ' because the entered password authenticates the account');
+      FailureReason := '';
+    end;
     if not CredentialMatchesEnteredPassword then
     begin
       WriteInstallerLog('ERROR: Credential validation failed immediately after user creation for ' + UserName + ' (method=' + UserCreatePath + ')');
@@ -9401,11 +9824,19 @@ begin
       // membership is what actually grants RDP access. Failing to establish it means
       // the account is unusable for RDP and must be reported as a failure, not as a
       // warning - that silent downgrade is what produced the original bug report.
+      StageTick := GetTickCount;
+      WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: Administrators membership starting (group="' +
+        GroupAdministratorsName + '")');
       GroupErr := '';
       if AddUserToGroupViaADSI(SID_ADMINISTRATORS, GroupAdministratorsName, UserName, GroupErr) then
-        LogInfo('User ' + UserName + ' added to group ' + GroupAdministratorsName)
+      begin
+        LogInfo('User ' + UserName + ' added to group ' + GroupAdministratorsName +
+          ' [stage ' + IntToStr(GetTickCount - StageTick) + 'ms]')
+      end
       else
       begin
+        WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: Administrators membership FAILED after ' +
+          IntToStr(GetTickCount - StageTick) + 'ms');
         LogError('ERROR: Could not add ' + UserName + ' to ' + GroupAdministratorsName + ': ' + GroupErr);
         if FailureReason = '' then
           FailureReason := 'the account could not be added to ' + GroupAdministratorsName + ' (' + GroupErr + ')';
@@ -9439,12 +9870,16 @@ begin
         WriteInstallerLog('INFO: Remote Desktop Users group does not exist on this system; skipping that membership for ' + UserName)
       else
       begin
+        StageTick := GetTickCount;
+        WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: Remote Desktop Users membership starting (group="' +
+          GroupRDPUsersName + '")');
         GroupErr := '';
         if AddUserToGroupViaADSI(SID_RDP_USERS, GroupRDPUsersName, UserName, GroupErr) then
-          LogInfo('User ' + UserName + ' added to group ' + GroupRDPUsersName)
+          LogInfo('User ' + UserName + ' added to group ' + GroupRDPUsersName +
+            ' [stage ' + IntToStr(GetTickCount - StageTick) + 'ms]')
         else
           LogWarn('WARNING: Could not add ' + UserName + ' to ' + GroupRDPUsersName + ': ' + GroupErr +
-            ' (Administrators membership already grants RDP access)');
+            ' (Administrators membership already grants RDP access) [stage ' + IntToStr(GetTickCount - StageTick) + 'ms]');
       end;
 
       // --- LSA remote-interactive logon right ---------------------------------
@@ -9455,7 +9890,11 @@ begin
       // is not authorized for remote login" even though every membership and
       // credential check passed. Granting the right (and clearing the Deny
       // twin) closes that gap for the account we just authorised.
+      StageTick := GetTickCount;
+      WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: granting SeRemoteInteractiveLogonRight');
       GrantRdpLogonRight(UserName);
+      WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: logon right stage finished [stage ' +
+        IntToStr(GetTickCount - StageTick) + 'ms]');
 
       // --- RDP shortcut: created only for an account that is verified usable ----
       if FailureReason = '' then
@@ -9488,7 +9927,14 @@ begin
       if FailureReason = '' then
         FailureReason := 'the account could not be set up completely';
       UserCreateFailures.Add(UserName + '|' + FailureReason);
-      LogError('ERROR: User ' + UserName + ' was NOT set up correctly: ' + FailureReason);
+      LogError('ERROR: User ' + UserName + ' was NOT set up correctly: ' + FailureReason +
+        ' [createPath=' + UserCreatePath + ' | credentialValid=' + BoolToStr(CredentialMatchesEnteredPassword) +
+        ' | accountPreExisted=' + BoolToStr(AccountPreExisted) +
+        ' | createdInThisRun=' + BoolToStr(CreatedInThisRun) +
+        ' | adsiHang=' + BoolToStr(AdsiHangDetected) + ']');
+      // Preserve the ADSI stage trace for the bug report even when no watchdog
+      // timeout fired: it is the record of where each ADSI call actually stuck.
+      DumpAccountStageTrace('user ' + UserName + ' failed');
     end;
     ClearLoggerSecrets;
 
