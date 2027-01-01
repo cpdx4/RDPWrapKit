@@ -20,6 +20,9 @@
 ;   - All PowerShell commands run with ExecutionPolicy Bypass for reliability
 ;   - Passwords are encrypted using SecureString before writing to temp files
 ;   - Temporary files containing sensitive data are deleted after use
+;   - Every other temporary file has its text imported into the main install log
+;     by ImportAndDeleteTempFile before it is deleted, so diagnostics survive the
+;     removal of Setup's {tmp} folder (pw_* and enc_* files are exempt)
 ;   - Admin privileges required for system modifications
 ;
 ; ARCHITECTURE:
@@ -144,6 +147,8 @@ function GetLocalizedGroupName(const Sid, Fallback: string): string; forward;
 procedure LogAccountEnvironment; forward;
 procedure ResetAccountStageTrace; forward;
 procedure DumpTextFileToLog(const HeaderText, FilePath: string); forward;
+// Import a temporary file's text into the main log and then delete the file.
+procedure ImportAndDeleteTempFile(const FilePath, Context: string); forward;
 // Account-operation stage trace (defined with the account helpers below).
 function AccountStageTracePath: string; forward;
 function BuildPSStageInit(const StagePath: string): string; forward;
@@ -751,6 +756,12 @@ const
   // Debug controls
   PRESERVE_USER_CREATE_DEBUG_LOGS = 0;
   CLEANUP_DEBUG_FILES_ON_FINISH = 0;
+
+  // Bounds for ImportAndDeleteTempFile: how much of one temporary file is copied
+  // into the main log before the file is deleted. Keeps a runaway capture from
+  // flooding the log (and the wizard's Show Install Log view).
+  TEMP_IMPORT_MAX_LINES = 500;
+  TEMP_IMPORT_MAX_LINE_LEN = 1000;
 
   // Password pipeline diagnostics (temporary deep debugging)
   PASSWORD_PIPELINE_DIAG = 0;
@@ -3248,8 +3259,8 @@ begin
   StartTick := GetTickCount;
   ExitCodeOut := -1;
   TimedOut := False;
-  DeleteFile(MarkerPath);
-  DeleteFile(PidPath);
+  ImportAndDeleteTempFile(MarkerPath, 'ExecPSScriptTracked stale marker');
+  ImportAndDeleteTempFile(PidPath, 'ExecPSScriptTracked stale pid');
 
   LogDebug('ExecPSScriptTracked[' + Tag + ']: script=' + ScriptPath +
     ' | timeout=' + IntToStr(TimeoutMs) + 'ms' +
@@ -3260,8 +3271,8 @@ begin
   if not Exec(PSHost, BuildPowerShellFileArgs(ScriptPath, PSParams, True), '', SW_HIDE, ewNoWait, LaunchRc) then
   begin
     LogError('ExecPSScriptTracked[' + Tag + ']: could not start PowerShell at ' + PSHost);
-    DeleteFile(MarkerPath);
-    DeleteFile(PidPath);
+    ImportAndDeleteTempFile(MarkerPath, 'ExecPSScriptTracked launch failure marker');
+    ImportAndDeleteTempFile(PidPath, 'ExecPSScriptTracked launch failure pid');
     LogExit('ExecPSScriptTracked');
     exit;
   end;
@@ -3274,8 +3285,8 @@ begin
     MarkerText := Trim(ReadTextFileSafe(MarkerPath));
     ExitCodeOut := StrToIntDef(MarkerText, -1);
   end;
-  DeleteFile(MarkerPath);
-  DeleteFile(PidPath);
+  ImportAndDeleteTempFile(MarkerPath, 'ExecPSScriptTracked completion marker');
+  ImportAndDeleteTempFile(PidPath, 'ExecPSScriptTracked pid');
 
   if TimedOut then
     ExitCodeOut := -1;
@@ -3317,7 +3328,7 @@ begin
   MarkerPath := TempFile('runner_' + SanitizeFileName(Tag) + '.done');
   PidPath := TempFile('runner_' + SanitizeFileName(Tag) + '.pid');
   ErrPath := TempFile('runner_' + SanitizeFileName(Tag) + '.err');
-  DeleteFile(ErrPath);
+  ImportAndDeleteTempFile(ErrPath, 'RunPSFileTimed stale error capture');
   SaveStringToFile(RunnerPath, BuildTrackedPSScript(Body, MarkerPath, PidPath, ErrPath), False);
 
   LogDebug('RunPSFileTimed[' + Tag + ']: target=' + ScriptPath +
@@ -3325,7 +3336,7 @@ begin
     ' | args=' + MaskPasswordsInString(PSParams));
   Result := ExecPSScriptTracked(RunnerPath, '', MarkerPath, PidPath, Tag, TimeoutMs,
     ResultCode, TimedOut);
-  DeleteFile(RunnerPath);
+  ImportAndDeleteTempFile(RunnerPath, 'RunPSFileTimed runner script');
 
   // Publish the timeout outcome for callers that need to distinguish "the script
   // failed" from "the script was killed at the limit" (used by the ADSI fallback
@@ -3383,7 +3394,7 @@ begin
     'ms | command=' + MaskPasswordsInString(PSCommand));
   Result := ExecPSScriptTracked(ScriptPath, '', MarkerPath, PidPath, Tag, TimeoutMs,
     ResultCode, TimedOut);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'RunPSCommandTimed script');
   if TimedOut then
     LogError('RunPSCommandTimed[' + Tag + ']: PowerShell command TIMED OUT after ' +
       IntToStr(TimeoutMs) + 'ms and was terminated');
@@ -3416,8 +3427,8 @@ begin
   Token := NextTempToken;
   OutPath := TempFile('cmd_' + SanitizeFileName(OutTag) + '_' + Token + '.log');
   DonePath := TempFile('cmd_' + SanitizeFileName(OutTag) + '_' + Token + '.done');
-  DeleteFile(OutPath);
-  DeleteFile(DonePath);
+  ImportAndDeleteTempFile(OutPath, 'RunCmdCaptureText stale output');
+  ImportAndDeleteTempFile(DonePath, 'RunCmdCaptureText stale done marker');
 
   // CRITICAL cmd.exe /c quoting rules (identical reasoning to RunCmdCapture):
   // when the command after /c starts with a quote, cmd.exe strips that leading
@@ -3444,8 +3455,8 @@ begin
     ExitCodeOut := StrToIntDef(Trim(ReadTextFileSafe(DonePath)), -1);
 
   Result := Trim(ReadTextFileSafe(OutPath));
-  DeleteFile(OutPath);
-  DeleteFile(DonePath);
+  ImportAndDeleteTempFile(OutPath, 'RunCmdCaptureText output capture');
+  ImportAndDeleteTempFile(DonePath, 'RunCmdCaptureText done marker');
 
   LogDebug('RunCmdCaptureText[' + OutTag + ']: exit=' + IntToStr(ExitCodeOut) +
     ' | timedOut=' + BoolToStr(TimedOut) +
@@ -3484,9 +3495,9 @@ begin
   DonePath := TempFile('psout_' + Token + '.done');
   PidPath := TempFile('psout_' + Token + '.pid');
   ScriptPath := TempFile('psquery_' + Token + '.ps1');
-  DeleteFile(PSPath);
-  DeleteFile(DonePath);
-  DeleteFile(PidPath);
+  ImportAndDeleteTempFile(PSPath, 'GetPSOutput stale output');
+  ImportAndDeleteTempFile(DonePath, 'GetPSOutput stale done marker');
+  ImportAndDeleteTempFile(PidPath, 'GetPSOutput stale pid');
 
   // The query is written to a real .ps1 file (not passed with -Command) so no
   // command-line quoting rule can break it, and so the child can report its own
@@ -3501,7 +3512,7 @@ begin
   LogDebug('GetPSOutput: host=' + PSHost + ' | timeout=' + IntToStr(PS_TIMEOUT_QUERY) +
     'ms | command=' + MaskPasswordsInString(Command));
   ExecPSScriptTracked(ScriptPath, '', DonePath, PidPath, 'GetPSOutput', PS_TIMEOUT_QUERY, RC, TimedOut);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'GetPSOutput query script');
   if TimedOut then
   begin
     LogError('GetPSOutput: PowerShell query TIMED OUT after ' + IntToStr(PS_TIMEOUT_QUERY) +
@@ -3541,9 +3552,9 @@ begin
     LogDebug('GetPSOutput: no output (RC=' + IntToStr(RC) + ')');
   // Clean up on EVERY exit path. The old code deleted the output file only on the
   // success path, so a timeout or a failed read left a locked file behind.
-  DeleteFile(PSPath);
-  DeleteFile(DonePath);
-  DeleteFile(PidPath);
+  ImportAndDeleteTempFile(PSPath, 'GetPSOutput output capture');
+  ImportAndDeleteTempFile(DonePath, 'GetPSOutput done marker');
+  ImportAndDeleteTempFile(PidPath, 'GetPSOutput pid');
   LogDebug('GetPSOutput exit=' + IntToStr(RC) + ' resultLen=' + IntToStr(Length(Result)) + ' [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
   LogExit('GetPSOutput');
 end;
@@ -3573,8 +3584,8 @@ begin
   Token := NextTempToken;
   PSPath := TempFile('psall_' + Token + '.txt');
   DonePath := TempFile('psall_' + Token + '.done');
-  DeleteFile(PSPath);
-  DeleteFile(DonePath);
+  ImportAndDeleteTempFile(PSPath, 'ExecPSCaptureAll stale output');
+  ImportAndDeleteTempFile(DonePath, 'ExecPSCaptureAll stale done marker');
 
   // The command is written to a real .ps1 file (not passed with -Command) so no
   // command-line quoting rule can break it, and so the child can report its own
@@ -3586,7 +3597,7 @@ begin
   WrappedCommand := '  & { ' + Command + ' } *>&1 | Out-File -Encoding UTF8 ''' + PSPath + ''' -Force';
   PidPath := TempFile('psall_' + Token + '.pid');
   ScriptPath := TempFile('pscapture_' + Token + '.ps1');
-  DeleteFile(PidPath);
+  ImportAndDeleteTempFile(PidPath, 'ExecPSCaptureAll stale pid');
   SaveStringToFile(ScriptPath,
     BuildTrackedPSScript(WrappedCommand, DonePath, PidPath, PSPath), False);
   LogDebug('ExecPSCaptureAll: host=' + PSHost + ' | timeout=' + IntToStr(PS_TIMEOUT_CAPTURE) + 'ms');
@@ -3594,7 +3605,7 @@ begin
 
   Finished := ExecPSScriptTracked(ScriptPath, '', DonePath, PidPath, 'ExecPSCaptureAll',
     PS_TIMEOUT_CAPTURE, ResultCode, TimedOut);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'ExecPSCaptureAll script');
 
   if FileExists(PSPath) then
   begin
@@ -3632,9 +3643,9 @@ begin
   else
     LogDebug('ExecPSCaptureAll: no output file');
   // Clean up on EVERY exit path, including timeout and failed-read cases.
-  DeleteFile(PSPath);
-  DeleteFile(DonePath);
-  DeleteFile(PidPath);
+  ImportAndDeleteTempFile(PSPath, 'ExecPSCaptureAll output capture');
+  ImportAndDeleteTempFile(DonePath, 'ExecPSCaptureAll done marker');
+  ImportAndDeleteTempFile(PidPath, 'ExecPSCaptureAll pid');
 
   if TimedOut then
   begin
@@ -4028,9 +4039,9 @@ begin
   DonePath := TempFile('signing_cert.done');
   PidPath := TempFile('signing_cert.pid');
   ScriptPath := TempFile('ensure_signing_cert.ps1');
-  DeleteFile(OutPath);
-  DeleteFile(DonePath);
-  DeleteFile(PidPath);
+  ImportAndDeleteTempFile(OutPath, 'EnsureRDPSigningCert stale output');
+  ImportAndDeleteTempFile(DonePath, 'EnsureRDPSigningCert stale done marker');
+  ImportAndDeleteTempFile(PidPath, 'EnsureRDPSigningCert stale pid');
   SaveStringToFile(ScriptPath, BuildEnsureSigningCertScript, False);
 
   PSParams :=
@@ -4044,7 +4055,7 @@ begin
   TimedOut := False;
   ExecPSScriptTracked(ScriptPath, PSParams, DonePath, PidPath, 'EnsureRDPSigningCert',
     PS_TIMEOUT_CAPTURE, ResultCode, TimedOut);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'EnsureRDPSigningCert script');
   if TimedOut then
     LogError('EnsureRDPSigningCert: the certificate script TIMED OUT after ' +
       IntToStr(PS_TIMEOUT_CAPTURE) + 'ms and was terminated');
@@ -4078,7 +4089,7 @@ begin
     LogError('EnsureRDPSigningCert: the certificate script produced NO output file at all - ' +
       'it either never started or was killed before its first stage marker');
 
-  DeleteFile(DonePath);
+  ImportAndDeleteTempFile(DonePath, 'EnsureRDPSigningCert done marker');
 
   if Found then
     LogInfo('EnsureRDPSigningCert: cert ensured and registered (thumb=' +
@@ -4750,6 +4761,107 @@ begin
   LogExit('DumpTextFileToLog');
 end;
 
+// -----------------------------------------------------------------------------
+// TEMP FILE IMPORT (evidence preservation)
+// -----------------------------------------------------------------------------
+// Setup deletes its {tmp} folder when it exits, so every diagnostic artifact the
+// run produced there - PowerShell error captures, generated scripts, marker files,
+// the account stage trace - used to disappear together with that folder. Each of
+// those files now passes through ImportAndDeleteTempFile(), which copies its text
+// into the persistent installer log BEFORE the file is removed, so the evidence
+// outlives the temp directory.
+//
+// Two classes of file are deliberately NOT imported:
+//   * secret-bearing files: the plaintext password staging file (pw_*.tmp) and the
+//     DPAPI-protected blob (enc_*.txt). Their content must never reach a log that
+//     support may receive, so they are deleted without being read.
+//   * binaries (downloaded installers): a text dump of an .exe is noise, and the
+//     size/signature facts are already logged by the caller.
+// Every imported line still flows through LoggerWrite, so the centralized redaction
+// and the runtime secret scrubber apply exactly as they do to any other log line.
+function IsSecretTempFileName(const FilePath: string): Boolean;
+var
+  Name: string;
+begin
+  Name := Lowercase(ExtractFileName(FilePath));
+  Result := (Pos('pw_', Name) = 1) or (Pos('enc_', Name) = 1);
+end;
+
+function IsBinaryTempFileExt(const FilePath: string): Boolean;
+var
+  Ext: string;
+begin
+  Ext := Lowercase(ExtractFileExt(FilePath));
+  Result := (Ext = '.exe') or (Ext = '.dll') or (Ext = '.msi') or (Ext = '.zip') or
+    (Ext = '.bmp') or (Ext = '.png') or (Ext = '.ico');
+end;
+
+procedure ImportAndDeleteTempFile(const FilePath, Context: string);
+var
+  Tmp: TStringList;
+  k, Shown: Integer;
+  Line: string;
+  FileBytes: Int64;
+begin
+  if Trim(FilePath) = '' then
+    exit;
+
+  // Nothing on disk means the caller is pre-cleaning a name a previous run left
+  // behind (or the child never wrote anything): there is no evidence to keep.
+  if not FileExists(FilePath) then
+    exit;
+
+  if IsSecretTempFileName(FilePath) then
+  begin
+    LogDebug('TempImport[' + Context + ']: secret-bearing temp file deleted without import: ' + FilePath);
+    DeleteFile(FilePath);
+    exit;
+  end;
+
+  if IsBinaryTempFileExt(FilePath) then
+  begin
+    FileBytes := WinGetFileSize(FilePath);
+    LogDebug('TempImport[' + Context + ']: binary temp file deleted without import: ' + FilePath +
+      ' (size=' + IntToStr(FileBytes) + ' bytes)');
+    DeleteFile(FilePath);
+    exit;
+  end;
+
+  Tmp := TStringList.Create;
+  try
+    try
+      Tmp.LoadFromFile(FilePath);
+      if Tmp.Count = 0 then
+        LogDebug('TempImport[' + Context + ']: ' + FilePath + ' (empty, nothing to import)')
+      else
+      begin
+        Shown := Tmp.Count;
+        if Shown > TEMP_IMPORT_MAX_LINES then
+          Shown := TEMP_IMPORT_MAX_LINES;
+        LogDebug('TempImport[' + Context + ']: ' + FilePath + ' (' + IntToStr(Tmp.Count) + ' lines)');
+        for k := 0 to Shown - 1 do
+        begin
+          Line := Tmp[k];
+          if Length(Line) > TEMP_IMPORT_MAX_LINE_LEN then
+            Line := Copy(Line, 1, TEMP_IMPORT_MAX_LINE_LEN) + '...[line truncated]';
+          LogDebug('  | ' + Line);
+        end;
+        if Tmp.Count > Shown then
+          LogDebug('  | ... ' + IntToStr(Tmp.Count - Shown) + ' more line(s) not imported');
+      end;
+    except
+      // A locked or unreadable file still gets deleted: the delete is the point,
+      // the import is best-effort evidence.
+      LogWarn('TempImport[' + Context + ']: could not read ' + FilePath);
+    end;
+  finally
+    Tmp.Free;
+  end;
+
+  if not DeleteFile(FilePath) then
+    LogWarn('TempImport[' + Context + ']: failed to delete ' + FilePath);
+end;
+
 procedure LogPasswordPipeline(const StageName, UserName, Password: string);
 begin
   if PASSWORD_PIPELINE_DIAG = 0 then
@@ -4859,12 +4971,7 @@ begin
   begin
     P := PendingDebugCleanupFiles[i];
     if FileExists(P) then
-    begin
-      if DeleteFile(P) then
-        LogDebug('Deleted deferred debug file: ' + P)
-      else
-        LogWarn('Failed to delete deferred debug file: ' + P);
-    end
+      ImportAndDeleteTempFile(P, 'Deferred debug file (Finish cleanup)')
     else
       LogDebug('Deferred debug file already missing: ' + P);
   end;
@@ -5369,7 +5476,7 @@ begin
   PSParams := BuildPSNamedParam('OutPath', OutPath);
   WriteInstallerLog('CapabilityProbe: PowerShell host=' + PSHost);
   RunPSFileTimed(ScriptPath, PSParams, 'CapabilityProbe', PS_TIMEOUT_SCRIPT, ResultCode);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'CapabilityProbe script');
   LogDebug('CapabilityProbe: exit=' + IntToStr(ResultCode));
 
   if not FileExists(OutPath) then
@@ -5490,7 +5597,7 @@ begin
     end;
   finally
     SL.Free;
-    DeleteFile(OutPath);
+    ImportAndDeleteTempFile(OutPath, 'CapabilityProbe output capture');
   end;
 
   if not LocalAccountsModuleAvailable then
@@ -5713,7 +5820,9 @@ end;
 procedure ResetAccountStageTrace;
 begin
   EnsureAccountStageTraceDir;
-  DeleteFile(AccountStageTracePath);
+  // A trace left behind by a previous run is imported into the log before the
+  // reset, so that earlier sequence survives the deletion of its file.
+  ImportAndDeleteTempFile(AccountStageTracePath, 'Previous run account stage trace');
   LogDebug('StageTrace: reset ' + AccountStageTracePath);
 end;
 
@@ -5958,7 +6067,7 @@ begin
     BuildPSNamedParam('UserName', UserName) + ' ' +
     BuildPSNamedParam('OutPath', OutPath);
   RunPSFileTimed(ScriptPath, PSParams, 'ValidateGroupMembershipADSI', PS_TIMEOUT_SCRIPT, ResultCode);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'ValidateGroupMembershipADSI script');
 
   if FileExists(OutPath) then
   begin
@@ -5973,7 +6082,7 @@ begin
       end;
     finally
       SL.Free;
-      DeleteFile(OutPath);
+      ImportAndDeleteTempFile(OutPath, 'ValidateGroupMembershipADSI output capture');
     end;
     if Pos('MEMBER=True', Text) > 0 then
       Result := True
@@ -6009,7 +6118,7 @@ begin
   SaveStringToFile(ScriptPath, BuildUserExistsPowerShellScript, False);
   PSParams := BuildPSNamedParam('UserName', UserName) + ' ' + BuildPSNamedParam('OutPath', OutPath);
   RunPSFileTimed(ScriptPath, PSParams, 'UserExistsLocal', PS_TIMEOUT_SCRIPT, ResultCode);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'UserExistsLocal script');
 
   Text := '';
   if FileExists(OutPath) then
@@ -6024,7 +6133,7 @@ begin
       end;
     finally
       SL.Free;
-      DeleteFile(OutPath);
+      ImportAndDeleteTempFile(OutPath, 'UserExistsLocal output capture');
     end;
   end;
 
@@ -6072,7 +6181,7 @@ begin
     BuildPSNamedParam('OutPath', OutPath);
   WriteInstallerLog('PowerShell File: ' + ScriptPath + ' ' + MaskPasswordsInString(PSParams));
   RunPSFileTimed(ScriptPath, PSParams, 'CreateLocalUserViaADSI', PS_TIMEOUT_ACCOUNT, ResultCode);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'CreateLocalUserViaADSI script');
 
   Tag := ReadOutputTag(OutPath, 'ADSI_CREATE_OK');
   if Tag = '' then
@@ -6117,7 +6226,7 @@ begin
     BuildPSNamedParam('Enable', BoolToIntStr(Enable)) + ' ' +
     BuildPSNamedParam('OutPath', OutPath);
   RunPSFileTimed(ScriptPath, PSParams, 'SetLocalUserEnabledViaADSI', PS_TIMEOUT_ACCOUNT, ResultCode);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'SetLocalUserEnabledViaADSI script');
 
   Tag := ReadOutputTag(OutPath, 'SET_USER_STATE_OK');
   Result := (Tag <> '');
@@ -6150,7 +6259,7 @@ begin
   SaveStringToFile(ScriptPath, BuildDeleteLocalUserPowerShellScript, False);
   PSParams := BuildPSNamedParam('UserName', UserName) + ' ' + BuildPSNamedParam('OutPath', OutPath);
   RunPSFileTimed(ScriptPath, PSParams, 'DeleteLocalUserViaADSI', PS_TIMEOUT_ACCOUNT, ResultCode);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'DeleteLocalUserViaADSI script');
 
   Tag := ReadOutputTag(OutPath, 'ADSI_DELETE_OK');
   Result := (Tag <> '');
@@ -6240,7 +6349,7 @@ begin
     BuildPSNamedParam('OutPath', OutPath) + ' ' +
     BuildPSNamedParam('SuccessTag', 'ADD_GROUP_OK');
   RunPSFileTimed(ScriptPath, PSParams, 'AddUserToGroupViaADSI', PS_TIMEOUT_ACCOUNT, ResultCode);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'AddUserToGroupViaADSI script');
 
   Tag := ReadOutputTag(OutPath, 'ADD_GROUP_OK');
   Result := (Tag <> '');
@@ -6386,7 +6495,7 @@ begin
   PSParams := BuildPSNamedParam('OutPath', OutPath);
   RunPSFileTimed(ScriptPath, PSParams, 'SetAllLocalAccountsPasswordNeverExpires',
     PS_TIMEOUT_SCRIPT, ResultCode);
-  DeleteFile(ScriptPath);
+  ImportAndDeleteTempFile(ScriptPath, 'Generated account script');
 
   Tag := ReadOutputTag(OutPath, 'PW_NEVER_EXPIRES_OK');
   if Tag <> '' then
@@ -6984,7 +7093,7 @@ begin
   LogEntry('GetLocalUsers');
   OpTick := GetTickCount;
   PSPath := ExpandConstant(TEMP_LOCAL_USERS);
-  DeleteFile(PSPath);
+  ImportAndDeleteTempFile(PSPath, 'GetLocalUsers stale user list');
 
   // PRIMARY PATH - native enumeration via the helper's --list-users verb.
   // That verb calls NetUserEnum (netapi32) once over the local SAM - the same
@@ -7084,7 +7193,7 @@ begin
     LogDebug('GetLocalUsers: found ' + IntToStr(UsersList.Count) + ' users [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
   finally
     Parts.Free;
-    DeleteFile(PSPath);
+    ImportAndDeleteTempFile(PSPath, 'GetLocalUsers user list capture');
   end;
   LogExit('GetLocalUsers');
 end;
@@ -8977,9 +9086,10 @@ end;
 procedure SecureCleanupTempFiles(const UserName: string);
 begin
   LogEntry('SecureCleanupTempFiles');
-  // Securely delete temporary files that contained sensitive data
-  DeleteFile(TempFile('enc_' + UserName + '.txt'));
-  DeleteFile(TempFile('create_rdp_' + UserName + '.ps1'));
+  // Securely delete temporary files that contained sensitive data. The enc_* blob is
+  // skipped by the importer (secret-bearing); the generated script is kept in the log.
+  ImportAndDeleteTempFile(TempFile('enc_' + UserName + '.txt'), 'SecureCleanupTempFiles password blob');
+  ImportAndDeleteTempFile(TempFile('create_rdp_' + UserName + '.ps1'), 'SecureCleanupTempFiles RDP script');
   LogDebug('SecureCleanupTempFiles: cleaned up for user=' + UserName);
   LogExit('SecureCleanupTempFiles');
 end;
@@ -9051,8 +9161,9 @@ begin
           PlainPath + '" "' + EncPath + '"', 'protect_legacy_' + UserName);
       end;
     finally
-      // The plaintext staging file must never outlive this call.
-      DeleteFile(PlainPath);
+      // The plaintext staging file must never outlive this call. Its pw_* name is on
+      // the importer's skip list, so it is deleted WITHOUT its content being logged.
+      ImportAndDeleteTempFile(PlainPath, 'EncryptPasswordToFile plaintext staging');
     end;
   end;
 
@@ -9065,7 +9176,7 @@ begin
   else
   begin
     if FileExists(EncPath) then
-      DeleteFile(EncPath);
+      ImportAndDeleteTempFile(EncPath, 'EncryptPasswordToFile failure cleanup');
     LogWarn('EncryptPasswordToFile failed for user=' + UserName + ' (exit=' + IntToStr(ResultCode) + ') [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
     LogAudit('account-change', 'protect-password', UserName, 'failed', 'required-rdp-shortcut-credential');
     Result := '';
@@ -9543,7 +9654,7 @@ begin
     'CreateRDPShortcut', PS_TIMEOUT_SCRIPT, ResultCode) then
     LogWarn('CreateRDPShortcut: the RDP-file PowerShell runner was terminated by the watchdog');
   LogDebug('CreateRDPShortcut: Wrapped PowerShell script exit code=' + IntToStr(ResultCode));
-  DeleteFile(RunnerPath);
+  ImportAndDeleteTempFile(RunnerPath, 'CreateRDPShortcut runner script');
   
   if ResultCode <> 0 then
   begin
@@ -10262,7 +10373,7 @@ begin
     end;
   finally
     Lines.Free;
-    DeleteFile(OutPath);
+    ImportAndDeleteTempFile(OutPath, 'ReadShortcutSettingsFromRdpFile output');
   end;
 
   // Apply to controls — Full Screen drives whether cboResolution is enabled
@@ -14203,7 +14314,7 @@ begin
           PromptManualDownload('VC++ Redistributable (2015-2022 x64)', URL_VCREDIST_X64, 'Download or signature validation failed (exit code ' + IntToStr(ResultCode) + ')');
         end;
         if FileExists(VCRedistPath) then
-          DeleteFile(VCRedistPath);
+          ImportAndDeleteTempFile(VCRedistPath, 'VC++ redistributable download');
       end
       else
       begin
@@ -15576,7 +15687,7 @@ begin
     end;
     if FileExists(InstallerPath) then
     begin
-      DeleteFile(InstallerPath);
+      ImportAndDeleteTempFile(InstallerPath, 'mstsc installer download');
       LogDebug('Deleted temp installer: ' + InstallerPath);
     end;
   end;
