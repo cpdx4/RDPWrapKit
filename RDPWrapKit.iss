@@ -16845,6 +16845,42 @@ begin
       else
         WriteInstallerLog('Registry: FAILED to set fClientDisableUDP');
 
+      // RemoteFX image quality and compression level. These two are the values the
+      // "Low FPS and Lag Troubleshooting" quick fix writes (ApplyLowFPSRecommended),
+      // so an install has to leave them at the same recommended values - otherwise a
+      // user who installed the product and then runs that quick fix sees "Not set" for
+      // both rows and the quick fix reads as if it were fixing something the install
+      // should already have done. Both are recorded so the uninstall puts back what
+      // this machine really had (an absent value is removed again, see
+      // RestoreRegistryFromChanges).
+      CL.Clear;
+      AddChangeComment(CL, 'What: the group policy that sets the RemoteFX image encoding');
+      AddChangeComment(CL, '      quality (ImageQuality under ...\Terminal Services).');
+      AddChangeComment(CL, 'Why:  2 - High keeps the encoding quality the RemoteFX Adaptive');
+      AddChangeComment(CL, '      Graphics pipeline is normally expected to use, and it is the value');
+      AddChangeComment(CL, '      the Low FPS and Lag quick fix recommends.');
+      AddChangeComment(CL, 'Undo: set ImageQuality back to the Original value, or delete it when');
+      AddChangeComment(CL, '      Original is ' + CHG_ABSENT + ' (absent lets Windows choose).');
+      if RegApplyAndRecordDWord('Registry.TerminalServices.ImageQuality', CL, HKLM, 'HKLM',
+        REG_TS_POLICIES, 'ImageQuality', 2, 'perf-tweak-image-quality') then
+        WriteInstallerLog('Registry: Set ImageQuality=2 (High)')
+      else
+        WriteInstallerLog('Registry: FAILED to set ImageQuality');
+
+      CL.Clear;
+      AddChangeComment(CL, 'What: the group policy that sets the RemoteFX compression level');
+      AddChangeComment(CL, '      (MaxCompressionLevel under ...\Terminal Services).');
+      AddChangeComment(CL, 'Why:  2 - Balanced is the recommended middle setting (1 - Memory is');
+      AddChangeComment(CL, '      the other suitable choice for a same-PC session) and it is the');
+      AddChangeComment(CL, '      value the Low FPS and Lag quick fix recommends.');
+      AddChangeComment(CL, 'Undo: set MaxCompressionLevel back to the Original value, or delete it');
+      AddChangeComment(CL, '      when Original is ' + CHG_ABSENT + ' (absent lets Windows choose).');
+      if RegApplyAndRecordDWord('Registry.TerminalServices.MaxCompressionLevel', CL, HKLM,
+        'HKLM', REG_TS_POLICIES, 'MaxCompressionLevel', 2, 'perf-tweak-compression') then
+        WriteInstallerLog('Registry: Set MaxCompressionLevel=2 (Balanced)')
+      else
+        WriteInstallerLog('Registry: FAILED to set MaxCompressionLevel');
+
       // Ensure TermService runs under the expected service account. Recorded too: a
       // service account is a machine setting like any other, and the account this
       // replaces is whatever the service really had (normally NetworkService, in
