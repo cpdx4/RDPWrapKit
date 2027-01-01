@@ -617,6 +617,13 @@ const
   REG_SHOW_USERS = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System';
   REG_RDP_TCP = 'SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp';
   REG_TS_POLICIES = 'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services';
+  // "Limit number of connections" (MaxInstanceCount). 1 = only one simultaneous
+  // RDP connection machine-wide; 0xFFFFFFFF is the documented unlimited default on
+  // the listener key and 999999 is the de-facto unlimited value the community
+  // writes. It can live in either of the two keys above: REG_TS_POLICIES (GPO) or
+  // REG_RDP_TCP (tsconfig.msc -> RDP-Tcp -> Network Adapter -> Maximum
+  // connections), so both are normalised by EnsureUnlimitedMaxInstanceCount.
+  RDP_MAX_CONNECTIONS_UNLIMITED = 999999;
   // Loopback alias used by TermWrap for local RDP sessions
   RDP_LOOPBACK_IP = '127.0.0.2';
   // Default RDP window resolution written into generated .rdp shortcut files
@@ -1470,6 +1477,69 @@ var
   Changed: Boolean;
 begin
   Result := RegSetStringIfChanged(Root, Key, ValueName, NewValue, Why, Changed);
+end;
+
+// ---------------------------------------------------------------------------
+// RDP CONNECTION LIMIT ("Limit number of connections" / MaxInstanceCount)
+// ---------------------------------------------------------------------------
+// MaxInstanceCount caps how many Remote Desktop connections may exist at the
+// same time. 1 = exactly one session machine-wide (this is the value behind the
+// "it only lets me have one RDP session at a time" report), 0xFFFFFFFF is the
+// documented unlimited default and 999999 is the de-facto unlimited value the
+// community writes. Only restrictive values are raised: a missing value (unless
+// WriteWhenAbsent) and a value already at or above the cap - the stock
+// 0xFFFFFFFF, for example - are left exactly as they are. 0 is treated as "not
+// restricted" so a host that already stores 0 for unlimited is not rewritten.
+// Stage only labels the log lines ('policy' / 'listener'); Why is the mandatory
+// AUDIT rationale forwarded to RegApplyDWord.
+// Returns True when the value is unlimited or needed no change, False when the
+// registry write failed. Changed reports whether a write actually happened.
+function EnsureUnlimitedMaxInstanceCount(const Key, Stage: string;
+  const WriteWhenAbsent: Boolean; const Why: string;
+  var Changed: Boolean): Boolean;
+var
+  Old: Cardinal;
+  HadValue: Boolean;
+begin
+  Result := True;
+  Changed := False;
+  Old := 0;
+  HadValue := RegQueryDWordValue(HKLM, Key, 'MaxInstanceCount', Old);
+
+  if HadValue then
+  begin
+    if (Old = 0) or (Old >= RDP_MAX_CONNECTIONS_UNLIMITED) then
+    begin
+      LogDebug('MaxInstanceCount[' + Stage + ']: ' + Key + ' already ' +
+        IntToStr(Old) + ', left untouched');
+      exit;
+    end;
+    WriteInstallerLog('Registry: MaxInstanceCount[' + Stage + '] ' + Key +
+      ' is ' + IntToStr(Old) + ' (only ' + IntToStr(Old) +
+      ' simultaneous RDP connection(s) allowed); raising to ' +
+      IntToStr(RDP_MAX_CONNECTIONS_UNLIMITED) + ' (unlimited)');
+  end
+  else if not WriteWhenAbsent then
+  begin
+    LogDebug('MaxInstanceCount[' + Stage + ']: ' + Key + ' not set, left untouched');
+    exit;
+  end
+  else
+    WriteInstallerLog('Registry: MaxInstanceCount[' + Stage + '] ' + Key +
+      ' not set; writing ' + IntToStr(RDP_MAX_CONNECTIONS_UNLIMITED) +
+      ' (unlimited connections)');
+
+  Changed := RegApplyDWord(HKLM, Key, 'MaxInstanceCount',
+    RDP_MAX_CONNECTIONS_UNLIMITED, Why);
+  if Changed then
+    WriteInstallerLog('Registry: MaxInstanceCount[' + Stage + '] = ' +
+      IntToStr(RDP_MAX_CONNECTIONS_UNLIMITED) + ' (unlimited connections)')
+  else
+  begin
+    WriteInstallerLog('Registry: FAILED to set MaxInstanceCount[' + Stage +
+      '] at ' + Key);
+    Result := False;
+  end;
 end;
 
 // ---------------------------------------------------------------------------
@@ -14088,6 +14158,7 @@ var
   DeleteErrMsg: string;
   PortNumber: Cardinal;
   StepName: string;
+  UnlimitedSessionsChanged: Boolean;
 begin
   if CurStep = ssInstall then StepName := 'ssInstall'
   else if CurStep = ssPostInstall then StepName := 'ssPostInstall'
@@ -14412,6 +14483,18 @@ begin
       else if Assigned(cmbGPCompression) and (cmbGPCompression.ItemIndex = 0) then
         RegDeleteValue(HKLM, REG_TS_POLICIES, 'MaxCompressionLevel');
 
+      // Repair a restrictive "Limit number of connections" value
+      // (MaxInstanceCount). Deliberately not tied to any checkbox: the symptom is
+      // "only one RDP session at a time", which a user cannot fix from this page,
+      // and this block runs on every Edit System-wide settings pass. Absent values
+      // are left alone here so this mode never creates policy values the user did
+      // not ask for.
+      UnlimitedSessionsChanged := False;
+      EnsureUnlimitedMaxInstanceCount(REG_TS_POLICIES, 'policy', False,
+        'repair-unlimited-sessions', UnlimitedSessionsChanged);
+      EnsureUnlimitedMaxInstanceCount(REG_RDP_TCP, 'listener', False,
+        'repair-unlimited-sessions', UnlimitedSessionsChanged);
+
       // Restart RDP Service if requested
       if Assigned(chkRestartRDP) and chkRestartRDP.Checked then
       begin
@@ -14419,7 +14502,11 @@ begin
         StopTermService;
         StartTermService;
         SetStepDone(StepRestartRDP, 'Restart Remote Desktop Services');
-      end;
+      end
+      else if UnlimitedSessionsChanged then
+        WriteInstallerLog('Registry: MaxInstanceCount changed, but Remote Desktop ' +
+          'Services was not restarted - restart the service or reboot before the ' +
+          'new connection limit takes effect');
 
       StatusOverlay.Caption := 'System changes applied.';
     end
@@ -14603,11 +14690,18 @@ begin
       else
         WriteInstallerLog('Registry: FAILED to set RdpLaunchConsentAccepted');
 
-      // Set unlimited max connections (default is 99999999, but some systems might have lower caps)
-      if RegApplyDWord(HKLM, REG_TS_POLICIES, 'MaxInstanceCount', 999999, 'core-unlimited-sessions') then
-        WriteInstallerLog('Registry: Set MaxInstanceCount=999999 (unlimited connections)')
-      else
-        WriteInstallerLog('Registry: FAILED to set MaxInstanceCount');
+      // Unlimited simultaneous RDP connections. MaxInstanceCount is the "Limit
+      // number of connections" value: 1 = a single session machine-wide, 999999
+      // and 0xFFFFFFFF = unlimited. It exists both as the Terminal Services policy
+      // and on the RDP-Tcp listener, and either copy can be left at 1 by a tweak
+      // tool, tsconfig.msc or an old GPO - so both are normalised. The policy copy
+      // is written even when absent (unchanged behaviour); the listener copy is
+      // only raised so the stock 0xFFFFFFFF default is never downgraded to 999999.
+      UnlimitedSessionsChanged := False;
+      EnsureUnlimitedMaxInstanceCount(REG_TS_POLICIES, 'policy', True,
+        'core-unlimited-sessions', UnlimitedSessionsChanged);
+      EnsureUnlimitedMaxInstanceCount(REG_RDP_TCP, 'listener', False,
+        'core-unlimited-sessions', UnlimitedSessionsChanged);
 
       // Disable RDP client UDP transport by default: prevents RDP lag/stutter in many cases
       if RegApplyDWord(HKLM, REG_TS_POLICIES + '\Client', 'fClientDisableUDP', 1, 'perf-tweak-tcp-only') then
