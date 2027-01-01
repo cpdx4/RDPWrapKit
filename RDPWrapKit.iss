@@ -928,6 +928,22 @@ function ChangeServiceConfigW(hService: Cardinal;
   lpServiceStartName, lpPassword, lpDisplayName: Cardinal): Boolean;
   external 'ChangeServiceConfigW@advapi32.dll stdcall';
 
+// Same SCM entry point, but with the service account as a real Pascal String
+// instead of a Cardinal. Pascal Script cannot pass NULL for a String parameter
+// (it always passes a pointer to an empty string - see the OpenSCManagerW note
+// above), so a single declaration cannot serve both callers: SvcSetStartType
+// needs 0 (NULL = "leave the account alone") for lpServiceStartName, while
+// setting an account needs a pointer to the actual wide-character account name.
+// lpPassword stays a Cardinal and is passed as 0 (NULL = keep whatever password
+// is stored) - which is correct here because the accounts this is used for
+// (NT AUTHORITY\NetworkService) have no password, and a pointer to an empty
+// string would be a password rewrite rather than "no change".
+function ChangeServiceConfigAccountW(hService: Cardinal;
+  dwServiceType, dwStartType, dwErrorControl: Cardinal;
+  lpBinaryPathName, lpLoadOrderGroup, lpdwTagId, lpDependencies: Cardinal;
+  lpServiceStartName: String; lpPassword, lpDisplayName: Cardinal): Boolean;
+  external 'ChangeServiceConfigW@advapi32.dll stdcall';
+
 // True when the service is installed (OpenService succeeded); StateOut receives
 // dwCurrentState so callers can turn it into the familiar status text.
 function WinQueryServiceState(const ServiceName: string; var StateOut: Cardinal): Boolean;
@@ -1035,6 +1051,75 @@ begin
     exit;
   end;
   Result := SvcSetStartType(ServiceName, SERVICE_AUTO_START);
+end;
+
+// Make sure a service runs as the expected account, but only write the
+// configuration when it is not already correct. The current account is read
+// from the service's own "ObjectName" value - the same value the SCM writes when
+// a service account is reconfigured - so the common case (Windows already has the
+// right account) performs no reconfiguration at all. Rewriting an already-correct
+// service account is the same pointless SCM write described in
+// SvcEnsureAutoStart above.
+//
+// The change itself goes through ChangeServiceConfigW: in-process, no cmd.exe,
+// no sc.exe, no redirected %TEMP% output and no exit-code marker file.
+function SvcEnsureServiceAccount(const ServiceName, AccountName: string): Boolean;
+var
+  Current: string;
+  SCM, Svc: Cardinal;
+begin
+  Result := False;
+  Current := '';
+  if RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\' + ServiceName,
+    'ObjectName', Current) then
+  begin
+    LogDebug('SvcEnsureServiceAccount: ' + ServiceName + ' ObjectName=' + Current);
+    if CompareText(Trim(Current), AccountName) = 0 then
+    begin
+      LogDebug('SvcEnsureServiceAccount: ' + ServiceName + ' already runs as ' +
+        AccountName + ', no config write');
+      Result := True;
+      exit;
+    end;
+  end
+  else
+    LogDebug('SvcEnsureServiceAccount: ' + ServiceName + ' ObjectName=<missing>');
+
+  SCM := OpenSCManagerW(0, 0, SC_MANAGER_CONNECT);
+  if SCM = 0 then
+  begin
+    LogWarn('SvcEnsureServiceAccount: OpenSCManager failed for ' + ServiceName);
+    LogAudit('service-change', 'set-service-account', ServiceName, 'open-scm-failed', 'required-service-account');
+    exit;
+  end;
+  try
+    Svc := OpenServiceW(SCM, ServiceName, SERVICE_CHANGE_CONFIG or SERVICE_QUERY_CONFIG or SERVICE_QUERY_STATUS);
+    if Svc = 0 then
+    begin
+      LogWarn('SvcEnsureServiceAccount: OpenService failed for ' + ServiceName);
+      LogAudit('service-change', 'set-service-account', ServiceName, 'open-service-failed', 'required-service-account');
+      exit;
+    end;
+    try
+      // Only the account changes: service type, start type, error control,
+      // binary path, load order group, tag id, dependencies and display name
+      // are all SERVICE_NO_CHANGE / NULL and stay exactly as they are.
+      if not ChangeServiceConfigAccountW(Svc, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE,
+        SERVICE_NO_CHANGE, 0, 0, 0, 0, AccountName, 0, 0) then
+      begin
+        LogWarn('SvcEnsureServiceAccount: ChangeServiceConfig failed for ' + ServiceName);
+        LogAudit('service-change', 'set-service-account', ServiceName, 'change-config-failed', 'required-service-account');
+        exit;
+      end;
+      Result := True;
+      LogInfo('SvcEnsureServiceAccount: ' + ServiceName + ' account set to ' + AccountName);
+      LogAudit('service-change', 'set-service-account', ServiceName, 'success', 'required-service-account');
+    finally
+      CloseServiceHandle(Svc);
+    end;
+  finally
+    CloseServiceHandle(SCM);
+  end;
 end;
 
 // Poll the SCM until the service reports TargetState, or give up.
@@ -6812,92 +6897,33 @@ begin
   Result := RC;
 end;
 
-// Shared helper: query a string value, fix it via sc.exe if wrong, then verify.
-procedure EnsureServiceStringConfig(const RegKey, ValueName, ScArgs, TargetValue, CheckDesc, FixDesc: string);
-var
-  Current: string;
-  RC: Integer;
-  OpTick: Cardinal;
-begin
-  LogEntry('EnsureServiceStringConfig');
-  OpTick := GetTickCount;
-  Current := '';
-  if RegQueryStringValue(HKLM, RegKey, ValueName, Current) then
-    LogDebug(CheckDesc + ': current ' + ValueName + '=' + Current)
-  else
-    LogDebug(CheckDesc + ': current ' + ValueName + '=<missing>');
-
-  if CompareText(Trim(Current), TargetValue) = 0 then
-  begin
-    LogDebug(CheckDesc + ': already correct, no action needed [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
-    LogExit('EnsureServiceStringConfig');
-    Exit;
-  end;
-
-  LogDebug(FixDesc + ': executing sc.exe fix');
-  RC := RunHidden('sc.exe', ScArgs);
-  if RC = 0 then
-    LogInfo(FixDesc + ': success')
-  else
-    LogWarn(FixDesc + ': failed: sc.exe exit=' + IntToStr(RC));
-
-  WaitWithUI(SLEEP_SHORT);
-  Current := '';
-  if RegQueryStringValue(HKLM, RegKey, ValueName, Current) then
-    LogDebug(CheckDesc + ' (post-fix): ' + ValueName + '=' + Current)
-  else
-    LogWarn(CheckDesc + ' (post-fix): ' + ValueName + ' could not be read');
-  LogInfo('EnsureServiceStringConfig completed [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
-  LogExit('EnsureServiceStringConfig');
-end;
-
-// Shared helper: query a DWord value, fix it via sc.exe if wrong, then verify.
-procedure EnsureServiceDWordConfig(const RegKey, ValueName, ScArgs: string; TargetValue: Cardinal; const CheckDesc, FixDesc: string);
-var
-  Current: Cardinal;
-  RC: Integer;
-  OpTick: Cardinal;
-begin
-  LogEntry('EnsureServiceDWordConfig');
-  OpTick := GetTickCount;
-  Current := $FFFFFFFF;
-  if RegQueryDWordValue(HKLM, RegKey, ValueName, Current) then
-    LogDebug(CheckDesc + ': current ' + ValueName + '=' + IntToStr(Current))
-  else
-    LogDebug(CheckDesc + ': current ' + ValueName + '=<unable to read>');
-
-  if Current = TargetValue then
-  begin
-    LogDebug(CheckDesc + ': already correct, no action needed [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
-    LogExit('EnsureServiceDWordConfig');
-    Exit;
-  end;
-
-  LogDebug(FixDesc + ': executing sc.exe fix');
-  RC := RunHidden('sc.exe', ScArgs);
-  if RC = 0 then
-    LogInfo(FixDesc + ': success')
-  else
-    LogWarn(FixDesc + ': failed: sc.exe exit=' + IntToStr(RC));
-
-  WaitWithUI(SLEEP_SHORT);
-  if RegQueryDWordValue(HKLM, RegKey, ValueName, Current) then
-    LogDebug(CheckDesc + ' (post-fix): ' + ValueName + '=' + IntToStr(Current))
-  else
-    LogWarn(CheckDesc + ' (post-fix): ' + ValueName + ' could not be read');
-  LogInfo('EnsureServiceDWordConfig completed [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
-  LogExit('EnsureServiceDWordConfig');
-end;
+// REMOVED: EnsureServiceStringConfig and EnsureServiceDWordConfig.
+//
+// They queried a service's registry value and then fixed it by shelling out to
+// the service control CLI. That process shape (elevated installer -> cmd.exe ->
+// service reconfiguration -> %TEMP% output redirection -> exit code written to
+// a marker file) is what heuristic AV engines score as T1059 / T1543.003, so
+// both helpers are gone.
+//
+// Service configuration is now done in-process through the SCM API helpers
+// defined with the other SCM helpers above the middle of the file:
+//   * start type          -> SvcEnsureAutoStart      (reads "Start", skips write)
+//   * service account     -> SvcEnsureServiceAccount (reads "ObjectName", skips write)
+// Neither path spawns a process, and neither touches %TEMP%.
 
 procedure EnsureTermServiceRunsAsNetworkService;
+var
+  OpTick: Cardinal;
 begin
   LogEntry('EnsureTermServiceRunsAsNetworkService');
-  EnsureServiceStringConfig(
-    REG_TERMSERVICE, 'ObjectName',
-    'config TermService obj= "NT AUTHORITY\NetworkService" password= ""',
-    'NT AUTHORITY\NetworkService',
-    'TermService account check',
-    'TermService account fix: set ObjectName to NT AUTHORITY\NetworkService');
+  OpTick := GetTickCount;
+  LogDebug('TermService account check: expected ObjectName=NT AUTHORITY\NetworkService');
+  if SvcEnsureServiceAccount('TermService', 'NT AUTHORITY\NetworkService') then
+    LogInfo('TermService account check: TermService runs as NT AUTHORITY\NetworkService')
+  else
+    LogWarn('TermService account fix: could not set ObjectName to NT AUTHORITY\NetworkService');
+  LogInfo('EnsureTermServiceRunsAsNetworkService completed [DURATION:' +
+    IntToStr(GetTickCount - OpTick) + 'ms]');
   LogExit('EnsureTermServiceRunsAsNetworkService');
 end;
 
@@ -6910,15 +6936,21 @@ begin
 end;
 
 procedure EnsureUmRdpServiceAutomatic;
+var
+  OpTick: Cardinal;
 begin
   LogEntry('EnsureUmRdpServiceAutomatic');
-  // Start type 2 = Automatic
-  EnsureServiceDWordConfig(
-    REG_UMRDPSERVICE, 'Start',
-    'config UmRdpService start=auto',
-    2,
-    'UmRdpService startup type check',
-    'UmRdpService startup type fix: set Start=2 (Automatic)');
+  OpTick := GetTickCount;
+  // Start type 2 = Automatic. SvcEnsureAutoStart reads the service's own Start
+  // value first and skips the ChangeServiceConfigW write when it is already
+  // Automatic, so the common case reconfigures nothing.
+  LogDebug('UmRdpService startup type check: expected Start=2 (Automatic)');
+  if SvcEnsureAutoStart('UmRdpService') then
+    LogInfo('UmRdpService startup type check: UmRdpService is Automatic')
+  else
+    LogWarn('UmRdpService startup type fix: could not set Start=2 (Automatic)');
+  LogInfo('EnsureUmRdpServiceAutomatic completed [DURATION:' +
+    IntToStr(GetTickCount - OpTick) + 'ms]');
   LogExit('EnsureUmRdpServiceAutomatic');
 end;
 
