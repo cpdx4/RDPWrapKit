@@ -77,7 +77,18 @@ WizardBackColor=#0b1018
 [Files]
 ; Icon file always extracted to temp for welcome page display.
 ; TermWrap files only copied when DoInstallTermWrap = True (checked via ShouldInstallFiles).
-Source: "third_party\termwrap_release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Check: ShouldInstallFiles
+; The two Windows Home extras are EXCLUDED here and installed by their own entries below, so
+; a Pro/Enterprise/Server install never carries files it has no use for.
+Source: "third_party\termwrap_release\*"; DestDir: "{app}"; Excludes: "UmWrap.dll,EndpWrap*.dll"; Flags: ignoreversion recursesubdirs; Check: ShouldInstallFiles
+; Windows Home only (ShouldInstallHomeExtras = DoInstallTermWrap and IsHomeEdition):
+;   UmWrap.dll   - becomes UmRdpService's ServiceDll (camera and USB redirection)
+;   EndpWrap.dll - replaces the audio enumerator DLL (audio recording redirection)
+; Both are staged in {app} next to TermWrap.dll. The System32 copies and every registry
+; hook they need are applied by ApplyHomeEditionExtras, which records each change
+; (and what the machine had before it) in {app}\system-changes.ini; the uninstall
+; puts them back with RestoreRecordedChanges.
+Source: "third_party\termwrap_release\UmWrap.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: ShouldInstallHomeExtras
+Source: "third_party\termwrap_release\EndpWrap.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: ShouldInstallHomeExtras
 Source: "output\{#HELPER_EXE}"; DestDir: "{tmp}"; Flags: ignoreversion dontcopy
 Source: "assets\RDPWrapKitIcon.bmp"; DestDir: "{tmp}"; Flags: ignoreversion dontcopy
 Source: "assets\rdp_edit_save.bmp"; DestDir: "{tmp}"; Flags: ignoreversion skipifsourcedoesntexist dontcopy
@@ -510,6 +521,21 @@ var
   // (field log 20261216-175950).
   RDPGroupNameOnly: Boolean;
   RDPGroupNameOnlySid: string;       // The machine-local SID of that name-only group
+  // ---------------------------------------------------------------------------
+  // WINDOWS EDITION CLASSIFICATION (Home vs Pro and above)
+  // ---------------------------------------------------------------------------
+  // Resolved once per run from EditionID and cached here, so every Home-only step
+  // asks the same question and the log explains it only once. Home is the edition
+  // that ships without the remote redirection components - and without the Remote
+  // Desktop Users group and the Remote Desktop firewall rule - which is exactly
+  // what the Home extras below add back.
+  WindowsEditionID: string;        // raw EditionID, e.g. 'Core' or 'Professional'
+  WindowsEditionIsHome: Boolean;   // True on the Home family (EditionID 'Core*')
+  WindowsEditionResolved: Boolean; // False until the first IsHomeEdition call
+  // True once UmWrap.dll has been written as UmRdpService's ServiceDll. UmRdpService
+  // is stopped together with TermService at the start of an install, so it has to be
+  // started again afterwards or the freshly written UmWrap hook is never loaded.
+  UmWrapHooked: Boolean;
   // Outcome of the startup GitHub release check. That check runs before the logger
   // is initialized, which is why its cost was invisible in field logs; the result is
   // buffered here and written once the log file exists.
@@ -617,6 +643,56 @@ const
   REG_SHOW_USERS = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System';
   REG_RDP_TCP = 'SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp';
   REG_TS_POLICIES = 'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services';
+  // ---------------------------------------------------------------------------
+  // WINDOWS HOME EXTRAS (UmWrap / EndpWrap)
+  // ---------------------------------------------------------------------------
+  // The registry form of the three group policy settings UmWrap's USB redirection
+  // needs. Names and value sets were read out of the ADMX templates (TerminalServer
+  // and DeviceInstallation), so they are exactly what gpedit itself would write:
+  //   AllowRemoteRPC            <- System\Device Installation\Allow remote access to
+  //                                the Plug and Play interface          (Enabled = 1)
+  //   fDisablePNPRedir          <- ...\Device and Resource Redirection\Do not allow
+  //                                supported Plug and Play device redirection
+  //                                                                     (Disabled = 0)
+  //   fUsbRedirectionEnableMode <- ...\RemoteFX USB Device Redirection\Allow RDP
+  //                                redirection of other supported RemoteFX USB
+  //                                devices from this computer  (1 = administrators
+  //                                only, 2 = administrators and users)
+  // They live under SOFTWARE\Policies, so they are machine-wide: the value each one
+  // held before is read, written to the changes file and put back by the uninstall.
+  REG_TS_CLIENT_POLICY = 'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client';
+  REG_DEVICE_INSTALL_POLICY = 'SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Settings';
+  // Value of fUsbRedirectionEnableMode the installer writes: administrators AND users.
+  USB_REDIRECTION_MODE_ADMINS_AND_USERS = 2;
+  // ---------------------------------------------------------------------------
+  // THE CHANGES FILE ({app}\system-changes.ini)
+  // ---------------------------------------------------------------------------
+  // Every change the installer makes is written to this plain-text file, with the
+  // value the machine had before and the value it was given, so a person can read
+  // it and put the machine back by hand - and the uninstaller restores from it
+  // instead of re-deriving fixed "stock" values. Nothing is parked in the registry:
+  // apart from the hooks themselves, the machine's registry stays as it was.
+  // It lives in the install folder, so it goes away with the folder. The field
+  // names are spelled once, here, so the writer and the reader cannot drift apart.
+  FILE_SYSTEM_CHANGES = 'system-changes.ini';
+  CHANGES_BACKUP_DIR = 'backup';   // holds the bytes of replaced system files
+  CHG_ROOT = 'Root';
+  CHG_KEY = 'Key';
+  CHG_VALUE = 'Value';
+  CHG_TYPE = 'Type';
+  CHG_PATH = 'Path';
+  CHG_ORIGINAL = 'Original';
+  CHG_ORIGINAL_BACKUP = 'OriginalBackup';
+  CHG_NEW = 'New';
+  CHG_NEW_SIZE = 'NewSize';
+  // What the file says when there was nothing there before the install.
+  CHG_ABSENT = '<absent>';
+  // What the file says when a file was already on the machine: its bytes were saved
+  // to the backup folder and OriginalBackup names them.
+  CHG_PRESENT = 'present';
+  // MoveFileExW flag: delete the file at the next boot. A DLL that a running process
+  // has loaded cannot be deleted now, but its delete can be scheduled.
+  MOVEFILE_DELAY_UNTIL_REBOOT = 4;
   // "Limit number of connections" (MaxInstanceCount). 1 = only one simultaneous
   // RDP connection machine-wide; 0xFFFFFFFF is the documented unlimited default on
   // the listener key and 999999 is the de-facto unlimited value the community
@@ -687,6 +763,9 @@ const
   // Application components and external resources
   FILE_TERMWRAP = 'TermWrap.dll';
   FILE_ZYDIS = 'Zydis.dll';
+  // Windows Home extras - see ApplyHomeEditionExtras.
+  FILE_UMWRAP = 'UmWrap.dll';
+  FILE_ENDPWRAP = 'EndpWrap.dll';
   URL_VCREDIST_X64 = 'https://aka.ms/vs/17/release/vc_redist.x64.exe';
   RDP_LISTEN_PORT = 3389;
   URL_RDP_INSTALLER = 'https://go.microsoft.com/fwlink/?linkid=2247659';
@@ -796,6 +875,13 @@ function LogonUser(lpUsername: string; lpDomain: string; lpPassword: string; dwL
 
 function CloseHandle(hObject: Cardinal): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+
+// Delayed delete, used when a Home-extras DLL is still loaded by a running process.
+// lpNewFileName is declared Cardinal and always passed as 0: Pascal Script cannot
+// pass NULL for a String parameter (it passes a pointer to an empty string - see the
+// OpenSCManagerW note below), and NULL is what MOVEFILE_DELAY_UNTIL_REBOOT means.
+function MoveFileExW(lpExistingFileName: String; lpNewFileName: Cardinal; dwFlags: Cardinal): Boolean;
+  external 'MoveFileExW@kernel32.dll stdcall';
 
 function GetTickCount: Cardinal;
   external 'GetTickCount@kernel32.dll stdcall';
@@ -4270,6 +4356,635 @@ begin
   Result := Caption;
 end;
 
+// -----------------------------------------------------------------------------
+// WINDOWS EDITION CLASSIFICATION (Home vs Pro and above)
+// -----------------------------------------------------------------------------
+// ONE place that decides "is this a Home edition", so every Home-only step asks
+// the same question. Home is the edition that ships without the remote redirection
+// components - and without the Remote Desktop Users group and the Remote Desktop
+// firewall rule - which is what the Home extras add back:
+//   * UmWrap.dll   -> UmRdpService ServiceDll  (camera and USB redirection)
+//   * EndpWrap.dll -> RDP-Tcp AudioEnumeratorDll (audio recording redirection)
+//   * the three group policy values UmWrap's USB redirection needs
+// Anything a Pro/Enterprise/Server install does must stay exactly as it was, so
+// Home-only work is gated on IsHomeEdition and nothing else.
+//
+// EditionID is the reliable discriminator: the Home family reports 'Core',
+// 'CoreN', 'CoreSingleLanguage' or 'CoreCountrySpecific', Pro reports
+// 'Professional'. Server SKUs report 'Server*' and are deliberately NOT Home -
+// they already carry the redirection components. ProductName is only a fallback
+// for an image that leaves EditionID empty; it reads 'Windows 10 Home' on Windows
+// 11 too, which is why it cannot be the primary source.
+function WindowsEditionIdFromRegistry: string;
+begin
+  Result := Trim(SafeRegString(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion',
+    'EditionID', ''));
+end;
+
+// Cached Home/not-Home verdict for this run. Resolved on first use; the first
+// resolution is the only one that writes the EDITION line, so the log answers the
+// question once no matter how many callers ask.
+function IsHomeEdition: Boolean;
+var
+  EditionId, ProductName: string;
+begin
+  if not WindowsEditionResolved then
+  begin
+    WindowsEditionID := WindowsEditionIdFromRegistry;
+    EditionId := Lowercase(WindowsEditionID);
+    ProductName := Lowercase(Trim(SafeRegString(HKLM,
+      'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'ProductName', '')));
+    WindowsEditionIsHome := False;
+    if EditionId <> '' then
+      WindowsEditionIsHome := (Copy(EditionId, 1, 4) = 'core')
+    else
+      WindowsEditionIsHome := (Pos(' home', ProductName) > 0);
+    WindowsEditionResolved := True;
+    WriteInstallerLog('EDITION: EditionID="' + WindowsEditionID + '" ProductName="' +
+      ProductName + '" -> IsHomeEdition=' + BoolToStr(WindowsEditionIsHome));
+  end;
+  Result := WindowsEditionIsHome;
+end;
+
+// -----------------------------------------------------------------------------
+// WINDOWS HOME EXTRAS (UmWrap + EndpWrap)
+// -----------------------------------------------------------------------------
+// Both files are TermWrap components by llccd (https://github.com/llccd/TermWrap)
+// and are installed the way upstream's own setup installs them, with one addition
+// upstream leaves to the user: the group policy values UmWrap's USB redirection
+// needs are applied here (and put back on uninstall).
+//
+// -----------------------------------------------------------------------------
+// THE CHANGES FILE ({app}\system-changes.ini)
+// -----------------------------------------------------------------------------
+// Every change the installer makes is written to a plain-text INI: one [Section]
+// per changed item, a ';' comment block that says what the item is and why it was
+// changed, and BOTH values -
+//   Original...  what the machine had BEFORE the installer ran (<absent> = nothing)
+//   New...       what the installer wrote instead
+// so a person can read the file and put the machine back by hand, and the
+// uninstaller restores from it instead of re-deriving fixed "stock" values.
+// Nothing is parked in the registry: apart from the hooks themselves, the machine's
+// registry stays exactly as Windows and TermWrap left it.
+//
+// Rules the writer keeps:
+//   * a section is only written AFTER the change was really made;
+//   * the Original is never rewritten - when a section is already in the file its
+//     recorded Original wins over the value this run just read, so running the
+//     installer again can never turn "what was here before" into "what we wrote";
+//   * sections are named Registry.<what> / File.<what>, and the restore walks every
+//     such section, so a new kind of change needs no change to the restore.
+
+function ChangesFilePath: string;
+begin
+  Result := AppBin(FILE_SYSTEM_CHANGES);
+end;
+
+// Where the bytes of a system file that was already on the machine are kept after
+// the installer replaced it. Next to the changes file, so it goes away with it.
+function ChangesBackupDir: string;
+begin
+  Result := AppBin(CHANGES_BACKUP_DIR);
+end;
+
+procedure AddChangeComment(SL: TStringList; const Text: string);
+begin
+  SL.Add('; ' + Text);
+end;
+
+// Loads the changes file into SL. False when there is none (or it cannot be read),
+// which is also the answer to "does this machine have anything recorded".
+function ChangesFileLoad(SL: TStringList): Boolean;
+begin
+  Result := False;
+  if not FileExists(ChangesFilePath) then
+    exit;
+  try
+    SL.LoadFromFile(ChangesFilePath);
+    Result := True;
+  except
+    LogWarn('ChangesFile: ' + ChangesFilePath + ' could not be read - treated as empty');
+    SL.Clear;
+    Result := False;
+  end;
+end;
+
+procedure ChangesFileSave(SL: TStringList);
+begin
+  ForceDirectories(ExtractFileDir(ChangesFilePath));
+  try
+    SL.SaveToFile(ChangesFilePath);
+    LogDebug('ChangesFile: wrote ' + ChangesFilePath + ' (' + IntToStr(SL.Count) + ' lines)');
+  except
+    LogWarn('ChangesFile: could not write ' + ChangesFilePath);
+  end;
+end;
+
+// The header and [Info] block a new changes file starts with. Written once: a later
+// run only adds or refreshes the sections below it.
+procedure ChangesFileAddHeader(SL: TStringList);
+begin
+  SL.Add('; ============================================================================');
+  SL.Add('; RDPWrapKit - the changes this installer made to Windows');
+  SL.Add('; ============================================================================');
+  SL.Add('; Every section below is ONE thing on this machine that the installer changed,');
+  SL.Add('; and a section is only written after the change was really made.');
+  SL.Add(';');
+  SL.Add(';   Original = what the machine had BEFORE the installer ran');
+  SL.Add(';   New      = what the installer wrote instead');
+  SL.Add(';   ' + CHG_ABSENT + ' = there was nothing there at all');
+  SL.Add(';');
+  SL.Add('; To undo one change by hand: put the Original value back, then make it take');
+  SL.Add('; effect the way the "Why" line above the section says. To undo everything at');
+  SL.Add('; once: run RDPWrapKit-Setup.exe and choose Uninstall - it restores from this');
+  SL.Add('; file. An Original is never rewritten, so running the installer again cannot');
+  SL.Add('; turn "what was there before" into "what we wrote".');
+  SL.Add('');
+  SL.Add('[Info]');
+  SL.Add('Installer=RDPWrapKit {#APP_VERSION_STRING}');
+  SL.Add('Build=' + BUILD_FINGERPRINT);
+  SL.Add('Windows=' + WindowsProductNameFromRegistry + ' (' + WindowsEditionID + ')');
+  SL.Add('Written=' + GetDateTimeString('yyyy-mm-dd hh:nn:ss', #0, #0));
+end;
+
+// Index of the '[Section]' line, or -1.
+function ChangesFileFindSection(SL: TStringList; const Section: string): Integer;
+var
+  i: Integer;
+begin
+  Result := -1;
+  for i := 0 to SL.Count - 1 do
+    if CompareText(Trim(SL[i]), '[' + Section + ']') = 0 then
+    begin
+      Result := i;
+      exit;
+    end;
+end;
+
+// Index of the line that starts the next section, or SL.Count.
+function ChangesFileSectionEnd(SL: TStringList; SectionStart: Integer): Integer;
+var
+  i: Integer;
+  Line: string;
+begin
+  Result := SL.Count;
+  for i := SectionStart + 1 to SL.Count - 1 do
+  begin
+    Line := Trim(SL[i]);
+    if (Line <> '') and (Line[1] = '[') then
+    begin
+      Result := i;
+      exit;
+    end;
+  end;
+end;
+
+// Index of the 'FieldName=...' line inside the section starting at SectionStart.
+function ChangesFileFindField(SL: TStringList; SectionStart: Integer;
+  const FieldName: string): Integer;
+var
+  i: Integer;
+  Line, Prefix: string;
+begin
+  Result := -1;
+  Prefix := Lowercase(FieldName) + '=';
+  for i := SectionStart + 1 to SL.Count - 1 do
+  begin
+    Line := Trim(SL[i]);
+    if (Line <> '') and (Line[1] = '[') then
+      exit;                        // the next section started: this one is done
+    if Copy(Lowercase(Line), 1, Length(Prefix)) = Prefix then
+    begin
+      Result := i;
+      exit;
+    end;
+  end;
+end;
+
+// Value of FieldName in a section already located at SectionStart ('' when absent).
+function ChangesFileFieldAt(SL: TStringList; SectionStart: Integer;
+  const FieldName: string): string;
+var
+  Idx: Integer;
+  Line: string;
+begin
+  Result := '';
+  Idx := ChangesFileFindField(SL, SectionStart, FieldName);
+  if Idx < 0 then
+    exit;
+  Line := SL[Idx];
+  Result := Trim(Copy(Line, Pos('=', Line) + 1, Length(Line)));
+end;
+
+// Value of FieldName in Section, read straight from the file ('' when missing).
+function ChangesFileRead(const Section, FieldName: string): string;
+var
+  SL: TStringList;
+  Start: Integer;
+begin
+  Result := '';
+  SL := TStringList.Create;
+  try
+    if not ChangesFileLoad(SL) then
+      exit;
+    Start := ChangesFileFindSection(SL, Section);
+    if Start < 0 then
+      exit;
+    Result := ChangesFileFieldAt(SL, Start, FieldName);
+  finally
+    SL.Free;
+  end;
+end;
+
+// True when the file already carries this section.
+function ChangesFileHasSection(const Section: string): Boolean;
+var
+  SL: TStringList;
+begin
+  Result := False;
+  SL := TStringList.Create;
+  try
+    if not ChangesFileLoad(SL) then
+      exit;
+    Result := (ChangesFileFindSection(SL, Section) >= 0);
+  finally
+    SL.Free;
+  end;
+end;
+
+procedure SLDeleteRange(SL: TStringList; StartIdx, EndIdx: Integer);
+var
+  i: Integer;
+begin
+  // From the end, so the earlier indexes stay valid.
+  for i := EndIdx - 1 downto StartIdx do
+    SL.Delete(i);
+end;
+
+// Writes one section, or replaces it when it is already there. Fields is a list of
+// 'Name=Value' lines and CommentLines a list of '; ...' lines written above them.
+// The caller has already resolved the Original (it keeps the one recorded in the
+// file when there is one - see RecordRegistryChange), so replacing the whole section
+// is what keeps the field order and the comments up to date as well.
+procedure ChangesFileWriteSection(const Section: string; CommentLines, Fields: TStringList);
+var
+  SL: TStringList;
+  Start, Stop, i: Integer;
+begin
+  SL := TStringList.Create;
+  try
+    if not ChangesFileLoad(SL) then
+      ChangesFileAddHeader(SL);
+    Start := ChangesFileFindSection(SL, Section);
+    if Start >= 0 then
+    begin
+      Stop := ChangesFileSectionEnd(SL, Start);
+      SLDeleteRange(SL, Start, Stop);
+      // no dangling blank line left behind by the section that was removed
+      while (Start < SL.Count) and (Trim(SL[Start]) = '') do
+        SL.Delete(Start);
+    end
+    else if SL.Count > 0 then
+      SL.Add('');
+    SL.Add('[' + Section + ']');
+    for i := 0 to CommentLines.Count - 1 do
+      SL.Add(CommentLines[i]);
+    for i := 0 to Fields.Count - 1 do
+      SL.Add(Fields[i]);
+    ChangesFileSave(SL);
+  finally
+    SL.Free;
+  end;
+end;
+
+// Records one registry value change. OriginalValue is what this run read from the
+// machine before writing NewValue; when the file already describes the item, the
+// Original recorded earlier is kept instead - that is the state to go back to.
+procedure RecordRegistryChange(const Section: string; CommentLines: TStringList;
+  const RootName, Key, ValueName, ValueType, OriginalValue, NewValue: string);
+var
+  Fields: TStringList;
+  KeptOriginal: string;
+begin
+  Fields := TStringList.Create;
+  try
+    if ChangesFileHasSection(Section) then
+      KeptOriginal := ChangesFileRead(Section, CHG_ORIGINAL)
+    else
+      KeptOriginal := OriginalValue;
+    if KeptOriginal <> OriginalValue then
+      LogInfo('ChangesFile: ' + Section + ' keeps the original an earlier run recorded (' +
+        KeptOriginal + '); this run read ' + OriginalValue);
+    Fields.Add(CHG_ROOT + '=' + RootName);
+    Fields.Add(CHG_KEY + '=' + Key);
+    Fields.Add(CHG_VALUE + '=' + ValueName);
+    Fields.Add(CHG_TYPE + '=' + ValueType);
+    Fields.Add(CHG_ORIGINAL + '=' + KeptOriginal);
+    Fields.Add(CHG_NEW + '=' + NewValue);
+    ChangesFileWriteSection(Section, CommentLines, Fields);
+    LogAudit('changes-file', 'record-registry', Key + '\' + ValueName, 'recorded', 'restore-record');
+  finally
+    Fields.Free;
+  end;
+end;
+
+// Records one file change. OriginalPresent says whether the file was already on the
+// machine; when it was, BackupPath names the copy of its bytes that the restore puts
+// back, and NewSize is the size of the copy the installer leaves in place (the
+// restore uses it to tell its own copy from anything put there later).
+procedure RecordFileChange(const Section: string; CommentLines: TStringList;
+  const DestPath, NewDesc: string; const OriginalPresent: Boolean;
+  const BackupPath, NewSize: string);
+var
+  Fields: TStringList;
+  OriginalText, KeptBackup: string;
+begin
+  Fields := TStringList.Create;
+  try
+    if ChangesFileHasSection(Section) then
+    begin
+      // Already described by an earlier run: its Original and the backup it saved
+      // are the state to go back to, not what this run sees (our own copy).
+      OriginalText := ChangesFileRead(Section, CHG_ORIGINAL);
+      KeptBackup := ChangesFileRead(Section, CHG_ORIGINAL_BACKUP);
+    end
+    else
+    begin
+      if OriginalPresent then
+        OriginalText := CHG_PRESENT
+      else
+        OriginalText := CHG_ABSENT;
+      KeptBackup := BackupPath;
+    end;
+    Fields.Add(CHG_PATH + '=' + DestPath);
+    Fields.Add(CHG_ORIGINAL + '=' + OriginalText);
+    if (OriginalText = CHG_PRESENT) and (KeptBackup <> '') then
+      Fields.Add(CHG_ORIGINAL_BACKUP + '=' + KeptBackup);
+    Fields.Add(CHG_NEW + '=' + NewDesc);
+    Fields.Add(CHG_NEW_SIZE + '=' + NewSize);
+    ChangesFileWriteSection(Section, CommentLines, Fields);
+    LogAudit('changes-file', 'record-file', DestPath, 'recorded', 'restore-record');
+  finally
+    Fields.Free;
+  end;
+end;
+
+// Copies a system file into place and records the change in the changes file.
+//
+// A file that is already there is copied to the backup folder first, so the restore
+// can put its exact bytes back - and a newer build still wins over an older copy,
+// which is what an upgrade needs. When the changes file already describes this
+// item, the backup the FIRST run made is left alone: what is on disk now is this
+// installer's own copy, and backing that up would destroy the original.
+function InstallHomeSysFile(const SrcPath, DestPath, Section: string;
+  CommentLines: TStringList): Boolean;
+var
+  BackupPath: string;
+  OriginalPresent: Boolean;
+begin
+  Result := False;
+  BackupPath := '';
+  OriginalPresent := FileExists(DestPath) and (not ChangesFileHasSection(Section));
+  if OriginalPresent then
+  begin
+    ForceDirectories(ChangesBackupDir);
+    BackupPath := ChangesBackupDir + '\' + ExtractFileName(DestPath);
+    if not CopyFile(DestPath, BackupPath, False) then
+    begin
+      LogWarn('HomeExtras: could not back up the existing ' + DestPath +
+        ' - it is NOT being replaced');
+      LogAudit('file-op', 'backup', DestPath, 'failed', 'restore-record');
+      exit;
+    end;
+    LogInfo('HomeExtras: backed up the existing ' + DestPath + ' to ' + BackupPath);
+  end;
+  if not CopyFile(SrcPath, DestPath, False) then
+  begin
+    LogWarn('HomeExtras: could not copy ' + SrcPath + ' -> ' + DestPath);
+    LogAudit('file-op', 'copy', DestPath, 'failed', 'restore-record');
+    exit;
+  end;
+  Result := True;
+  LogInfo('HomeExtras: installed ' + DestPath + ' (' +
+    IntToStr(WinGetFileSize(DestPath)) + ' bytes)');
+  LogAudit('file-op', 'copy', DestPath, 'installed', 'restore-record');
+  RecordFileChange(Section, CommentLines, DestPath,
+    'copied from ' + SrcPath + ' (' + IntToStr(WinGetFileSize(SrcPath)) + ' bytes)',
+    OriginalPresent, BackupPath, IntToStr(WinGetFileSize(DestPath)));
+end;
+
+// 'HKLM' -> HKLM and so on. Anything unknown maps to HKLM, the only root this
+// installer writes.
+function ChangesRootKey(const RootName: string): Integer;
+begin
+  if CompareText(RootName, 'HKCU') = 0 then Result := HKCU
+  else if CompareText(RootName, 'HKCR') = 0 then Result := HKCR
+  else if CompareText(RootName, 'HKU') = 0 then Result := HKU
+  else Result := HKLM;
+end;
+
+// Puts one recorded registry value back. It is only touched while the machine still
+// holds exactly the New value from the file: if something else changed it since the
+// install, that is somebody's decision and this leaves it alone (and reports the
+// item as not restored, so the changes file is kept as evidence).
+function RestoreRegistryFromChanges(const Section: string): Boolean;
+var
+  RootName, Key, ValueName, ValueType, Original, NewValue, CurrentStr: string;
+  Root: Integer;
+  CurrentDword: Cardinal;
+  StillOurs: Boolean;
+begin
+  Result := False;
+  RootName := ChangesFileRead(Section, CHG_ROOT);
+  Key := ChangesFileRead(Section, CHG_KEY);
+  ValueName := ChangesFileRead(Section, CHG_VALUE);
+  ValueType := ChangesFileRead(Section, CHG_TYPE);
+  Original := ChangesFileRead(Section, CHG_ORIGINAL);
+  NewValue := ChangesFileRead(Section, CHG_NEW);
+  if (Key = '') or (ValueName = '') then
+  begin
+    LogWarn('Restore [' + Section + ']: the section is incomplete - skipped');
+    exit;
+  end;
+  Root := ChangesRootKey(RootName);
+
+  if CompareText(ValueType, 'REG_DWORD') = 0 then
+    StillOurs := RegQueryDWordValue(Root, Key, ValueName, CurrentDword) and
+      (IntToStr(CurrentDword) = NewValue)
+  else
+    StillOurs := RegQueryStringValue(Root, Key, ValueName, CurrentStr) and
+      (CompareText(Trim(CurrentStr), Trim(NewValue)) = 0);
+
+  if not StillOurs then
+  begin
+    LogWarn('Restore [' + Section + ']: ' + Key + '\' + ValueName +
+      ' no longer holds what the installer wrote (' + NewValue + ') - left alone');
+    LogAudit('registry-change', 'restore', Key + '\' + ValueName, 'skipped-changed', 'restore-record');
+    exit;
+  end;
+
+  if Original = CHG_ABSENT then
+  begin
+    Result := RegDeleteValue(Root, Key, ValueName);
+    if Result then
+      LogInfo('Restore [' + Section + ']: removed ' + Key + '\' + ValueName +
+        ' (it did not exist before the install)')
+    else
+      LogWarn('Restore [' + Section + ']: could not remove ' + Key + '\' + ValueName);
+    LogAudit('registry-change', 'delete-value', Key + '\' + ValueName,
+      BoolToStr(Result), 'restore-record');
+    exit;
+  end;
+
+  if CompareText(ValueType, 'REG_DWORD') = 0 then
+    Result := RegApplyDWord(Root, Key, ValueName, StrToIntDef(Original, 0), 'restore-record')
+  else
+    Result := RegApplyString(Root, Key, ValueName, Original, 'restore-record');
+  if Result then
+    LogInfo('Restore [' + Section + ']: ' + Key + '\' + ValueName + ' = ' + Original +
+      ' (as it was before the install)')
+  else
+    LogWarn('Restore [' + Section + ']: could not restore ' + Key + '\' + ValueName);
+end;
+
+// Puts one recorded file back: the saved bytes when the machine had a file of that
+// name before the install, otherwise it removes the copy the installer put there.
+// A DLL a running process has loaded cannot be deleted now, so its delete is
+// scheduled for the next boot instead of being reported as removed.
+function RestoreFileFromChanges(const Section: string): Boolean;
+var
+  DestPath, Original, BackupPath, NewSize, CurSize: string;
+begin
+  Result := False;
+  DestPath := ChangesFileRead(Section, CHG_PATH);
+  Original := ChangesFileRead(Section, CHG_ORIGINAL);
+  BackupPath := ChangesFileRead(Section, CHG_ORIGINAL_BACKUP);
+  NewSize := ChangesFileRead(Section, CHG_NEW_SIZE);
+  if DestPath = '' then
+  begin
+    LogWarn('Restore [' + Section + ']: the section has no Path - skipped');
+    exit;
+  end;
+  if not FileExists(DestPath) then
+  begin
+    LogInfo('Restore [' + Section + ']: ' + DestPath + ' is already gone - nothing to undo');
+    Result := True;
+    exit;
+  end;
+  CurSize := IntToStr(WinGetFileSize(DestPath));
+  if (NewSize <> '') and (CurSize <> NewSize) then
+  begin
+    LogWarn('Restore [' + Section + ']: ' + DestPath + ' is not the copy the installer put there (' +
+      CurSize + ' bytes, expected ' + NewSize + ') - left alone');
+    LogAudit('file-op', 'restore', DestPath, 'skipped-changed', 'restore-record');
+    exit;
+  end;
+
+  if (Original = CHG_PRESENT) and (BackupPath <> '') then
+  begin
+    if not FileExists(BackupPath) then
+    begin
+      LogWarn('Restore [' + Section + ']: the saved original ' + BackupPath +
+        ' is missing - ' + DestPath + ' was left as it is');
+      exit;
+    end;
+    Result := CopyFile(BackupPath, DestPath, False);
+    if Result then
+      LogInfo('Restore [' + Section + ']: ' + DestPath + ' put back from ' + BackupPath)
+    else
+      LogWarn('Restore [' + Section + ']: could not put ' + DestPath + ' back from ' + BackupPath);
+    LogAudit('file-op', 'restore', DestPath, BoolToStr(Result), 'restore-record');
+    exit;
+  end;
+
+  if DeleteFile(DestPath) then
+  begin
+    Result := True;
+    LogInfo('Restore [' + Section + ']: removed ' + DestPath +
+      ' (it did not exist before the install)');
+    LogAudit('file-op', 'delete', DestPath, 'removed', 'restore-record');
+    exit;
+  end;
+  if MoveFileExW(DestPath, 0, MOVEFILE_DELAY_UNTIL_REBOOT) then
+  begin
+    Result := True;
+    LogWarn('Restore [' + Section + ']: ' + DestPath +
+      ' is in use; Windows removes it at the next restart');
+    LogAudit('file-op', 'delete-delayed', DestPath, 'scheduled', 'restore-record');
+  end
+  else
+    LogWarn('Restore [' + Section + ']: could not remove ' + DestPath + ' (still in use?)');
+end;
+
+// Undoes everything the changes file describes. Every [Registry.*] and [File.*]
+// section is walked, so a kind of change a later build records is restored without
+// touching this code. True only when nothing was left undone - an item somebody else
+// has changed since the install counts as left undone, so the file is kept and the
+// decision stays visible.
+function RestoreAllChanges: Boolean;
+var
+  SL: TStringList;
+  i: Integer;
+  Line, Section: string;
+begin
+  Result := False;
+  SL := TStringList.Create;
+  try
+    if not ChangesFileLoad(SL) then
+    begin
+      LogDebug('RestoreAllChanges: no ' + FILE_SYSTEM_CHANGES + ' at ' + ChangesFilePath);
+      exit;
+    end;
+    LogInfo('RestoreAllChanges: ' + IntToStr(SL.Count) + ' lines in ' + ChangesFilePath);
+    Result := True;
+    for i := 0 to SL.Count - 1 do
+    begin
+      Line := Trim(SL[i]);
+      if (Length(Line) > 2) and (Line[1] = '[') and (Line[Length(Line)] = ']') then
+      begin
+        Section := Copy(Line, 2, Length(Line) - 2);
+        if Copy(Section, 1, 9) = 'Registry.' then
+        begin
+          if not RestoreRegistryFromChanges(Section) then
+            Result := False;
+        end
+        else if Copy(Section, 1, 5) = 'File.' then
+        begin
+          if not RestoreFileFromChanges(Section) then
+            Result := False;
+        end;
+      end;
+    end;
+  finally
+    SL.Free;
+  end;
+end;
+
+// 64-bit load check through the helper. Setup.exe is a 32-bit process and cannot
+// load a 64-bit DLL, so the only way to prove that EndpWrap.dll loads (and would
+// therefore not take remote audio away from every program) is to ask the helper.
+function HelperLoadTest(const DllPath: string): Boolean;
+var
+  ExePath, OutText: string;
+  ResultCode: Integer;
+  OpTick: Cardinal;
+begin
+  Result := False;
+  OpTick := GetTickCount;
+  ExePath := ExpandConstant('{tmp}\' + HELPER_EXE);
+  if not FileExists(ExePath) then
+  begin
+    LogWarn('HelperLoadTest: ' + HELPER_EXE + ' is missing at ' + ExePath +
+      ' - the load check cannot run, so the DLL is not hooked');
+    exit;
+  end;
+  OutText := RunCmdCaptureText('"' + ExePath + '" --loadtest "' + DllPath + '"',
+    'loadtest', PS_TIMEOUT_NET, ResultCode);
+  Result := (Pos('LOADTEST|RESULT=OK', OutText) > 0);
+  LogDebug('HelperLoadTest: ' + DllPath + ' exit=' + IntToStr(ResultCode) + ' ok=' +
+    BoolToStr(Result) + ' [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
+end;
+
 // '0x' + the hex language id from Nls\Language\InstallLanguage ('0409' ->
 // '0x0409'). '' when the value is missing or not hexadecimal. This is the
 // fallback for the language tag when the helper cannot map the id to a BCP-47
@@ -4335,6 +5050,12 @@ begin
     LogInfo('SystemInfo: Edition=' + EditionID);
   if InstallLang <> '' then
     LogInfo('SystemInfo: InstallLanguage=' + InstallLang);
+  // The one classification every Home-only step is gated on (see IsHomeEdition).
+  // Logged here so a field log says up front which path the run took.
+  if IsHomeEdition then
+    LogInfo('SystemInfo: EditionKind=Home (Home extras apply: UmWrap, EndpWrap, USB redirection policies)')
+  else
+    LogInfo('SystemInfo: EditionKind=Pro/other (the Home extras do not apply)');
   LogInfo('SystemInfo: Arch=' + Arch);
   LogExit('LogSystemInfo');
 end;
@@ -9090,6 +9811,312 @@ begin
   Result := DoInstallTermWrap;
   LogDebug('ShouldInstallFiles: DoInstallTermWrap=' + BoolToStr(DoInstallTermWrap) + ' returning ' + BoolToStr(Result));
   LogExit('ShouldInstallFiles');
+end;
+
+function ShouldInstallHomeExtras: Boolean;
+begin
+  LogEntry('ShouldInstallHomeExtras');
+  // The Home extras only make sense together with TermWrap: UmWrap.dll is loaded by
+  // UmRdpService as its ServiceDll and EndpWrap.dll replaces the audio enumerator
+  // DLL. Asked from [Files] as a Check, so it must not touch the UI.
+  Result := DoInstallTermWrap and IsHomeEdition;
+  LogDebug('ShouldInstallHomeExtras: DoInstallTermWrap=' + BoolToStr(DoInstallTermWrap) +
+    ' IsHomeEdition=' + BoolToStr(IsHomeEdition) + ' returning ' + BoolToStr(Result));
+  LogExit('ShouldInstallHomeExtras');
+end;
+
+// Drops one section from the changes file (used when a change had to be rolled back
+// straight away, so the file never describes something that is not in place).
+procedure ChangesFileRemoveSection(const Section: string);
+var
+  SL: TStringList;
+  Start, Stop: Integer;
+begin
+  SL := TStringList.Create;
+  try
+    if not ChangesFileLoad(SL) then
+      exit;
+    Start := ChangesFileFindSection(SL, Section);
+    if Start < 0 then
+      exit;
+    Stop := ChangesFileSectionEnd(SL, Start);
+    SLDeleteRange(SL, Start, Stop);
+    while (Start < SL.Count) and (Trim(SL[Start]) = '') do
+      SL.Delete(Start);
+    ChangesFileSave(SL);
+  finally
+    SL.Free;
+  end;
+end;
+
+// ---------------------------------------------------------------------------
+// WINDOWS HOME EXTRAS: APPLY
+// ---------------------------------------------------------------------------
+// Runs in the Install TermWrap flow, after TermService (and UmRdpService, which
+// StopTermService stops first) has been stopped and after TermWrap's own hook is in
+// place. Every step is skipped on a non-Home edition, so Pro is left exactly as it
+// was. Each change is written to the changes file as it is made - with the value
+// the machine held a moment before - so the uninstall restores what was really
+// there instead of a hard-coded list of "stock" values.
+procedure ApplyHomeEditionExtras;
+var
+  UmWrapPath, EndpWrapPath, ZydisSrcPath: string;
+  SysEndpWrap, SysZydis: string;
+  Original: string;
+  Old: Cardinal;
+  ZydisInstalled, EndpWrapInstalled: Boolean;
+  CL: TStringList;
+begin
+  LogEntry('ApplyHomeEditionExtras');
+  UmWrapHooked := False;
+  if not IsHomeEdition then
+  begin
+    LogDebug('ApplyHomeEditionExtras: EditionID="' + WindowsEditionID +
+      '" is not Home - nothing to do');
+    LogExit('ApplyHomeEditionExtras');
+    exit;
+  end;
+
+  LogSectionHeader('WINDOWS HOME EXTRAS (UmWrap / EndpWrap)');
+  LogKeyValue('EditionID', WindowsEditionID);
+  LogKeyValue('Caption', WindowsProductNameFromRegistry);
+  LogKeyValue('ChangesFile', ChangesFilePath);
+
+  CL := TStringList.Create;
+  try
+    // --- UmWrap: UmRdpService ServiceDll = camera and USB redirection ---------
+    // Home's umrdp.dll does not provide it. UmWrap.dll sits next to TermWrap.dll,
+    // so the Zydis.dll already there resolves for it: the service host loads a
+    // ServiceDll with that DLL's own folder in the search path, exactly as it does
+    // for TermWrap.dll today.
+    UmWrapPath := AppBin(FILE_UMWRAP);
+    if not FileExists(UmWrapPath) then
+      LogWarn('HomeExtras: ' + FILE_UMWRAP + ' is missing at ' + UmWrapPath +
+        ' - camera and USB redirection were NOT hooked')
+    else
+    begin
+      Original := CHG_ABSENT;
+      if RegQueryStringValue(HKLM, REG_UMRDPSERVICE_PARAMS, 'ServiceDll', Original) then
+        LogInfo('HomeExtras: UmRdpService ServiceDll was "' + Original + '" before this install')
+      else
+        Original := CHG_ABSENT;
+      if RegApplyString(HKLM, REG_UMRDPSERVICE_PARAMS, 'ServiceDll', UmWrapPath,
+        'home-usb-camera-redirection') then
+      begin
+        UmWrapHooked := True;
+        LogInfo('HomeExtras: UmRdpService ServiceDll=' + UmWrapPath +
+          ' (camera and USB redirection)');
+        CL.Clear;
+        AddChangeComment(CL, 'What: the DLL the "User Mode RDP Service" (UmRdpService) loads.');
+        AddChangeComment(CL, 'Why:  Windows Home ships umrdp.dll, which cannot do camera or USB');
+        AddChangeComment(CL, '      redirection. UmWrap.dll (part of TermWrap, by llccd) adds it');
+        AddChangeComment(CL, '      back. Restart the UmRdpService service after restoring.');
+        RecordRegistryChange('Registry.UmRdpService.ServiceDll', CL, 'HKLM',
+          REG_UMRDPSERVICE_PARAMS, 'ServiceDll', 'REG_SZ', Original, UmWrapPath);
+      end
+      else
+        LogWarn('HomeExtras: could not set the UmRdpService ServiceDll to ' + UmWrapPath);
+    end;
+
+    // --- EndpWrap: RDP-Tcp AudioEnumeratorDll = audio recording redirection ---
+    // Windows loads this DLL by name out of System32, in every process that plays or
+    // records remote audio. Two consequences:
+    //   * it has to be in System32, not next to TermWrap.dll, and
+    //   * its static import of Zydis.dll is resolved from System32 as well (the
+    //     loader does not search a by-name DLL's own folder), so Zydis.dll has to be
+    //     there too or EndpWrap.dll cannot load at all.
+    // The hook is only written after a 64-bit process has really loaded the DLL: a
+    // DLL that does not load would leave every program without remote audio.
+    EndpWrapPath := AppBin(FILE_ENDPWRAP);
+    ZydisSrcPath := AppBin(FILE_ZYDIS);
+    SysEndpWrap := ExpandConstant('{sys}\' + FILE_ENDPWRAP);
+    SysZydis := ExpandConstant('{sys}\' + FILE_ZYDIS);
+    if (not FileExists(EndpWrapPath)) or (not FileExists(ZydisSrcPath)) then
+      LogWarn('HomeExtras: ' + FILE_ENDPWRAP + ' or ' + FILE_ZYDIS + ' is missing in ' +
+        AppRoot + ' - audio recording redirection was NOT hooked')
+    else
+    begin
+      CL.Clear;
+      AddChangeComment(CL, 'What: Zydis.dll copied into System32.');
+      AddChangeComment(CL, 'Why:  EndpWrap.dll imports Zydis.dll by name and the loader does not');
+      AddChangeComment(CL, '      look in EndpWrap''s own folder, so without this copy EndpWrap');
+      AddChangeComment(CL, '      cannot load at all.');
+      ZydisInstalled := InstallHomeSysFile(ZydisSrcPath, SysZydis, 'File.System32.Zydis', CL);
+
+      CL.Clear;
+      AddChangeComment(CL, 'What: EndpWrap.dll copied into System32.');
+      AddChangeComment(CL, 'Why:  Windows Home cannot record the local microphone over Remote');
+      AddChangeComment(CL, '      Desktop. EndpWrap.dll (part of TermWrap, by llccd) adds it back.');
+      AddChangeComment(CL, '      Every program that plays remote audio loads this DLL.');
+      EndpWrapInstalled := InstallHomeSysFile(EndpWrapPath, SysEndpWrap,
+        'File.System32.EndpWrap', CL);
+
+      if ZydisInstalled and EndpWrapInstalled then
+      begin
+        if HelperLoadTest(SysEndpWrap) then
+        begin
+          Original := CHG_ABSENT;
+          if RegQueryStringValue(HKLM, REG_RDP_TCP, 'AudioEnumeratorDll', Original) then
+            LogInfo('HomeExtras: AudioEnumeratorDll was "' + Original + '" before this install')
+          else
+            Original := CHG_ABSENT;
+          if RegApplyString(HKLM, REG_RDP_TCP, 'AudioEnumeratorDll', FILE_ENDPWRAP,
+            'home-audio-recording-redirection') then
+          begin
+            LogInfo('HomeExtras: AudioEnumeratorDll=' + FILE_ENDPWRAP +
+              ' (audio recording redirection)');
+            CL.Clear;
+            AddChangeComment(CL, 'What: the DLL Windows loads to hand remote audio to a session.');
+            AddChangeComment(CL, 'Why:  Windows Home cannot record from the local microphone over');
+            AddChangeComment(CL, '      Remote Desktop. EndpWrap.dll (TermWrap, llccd) adds it back.');
+            RecordRegistryChange('Registry.RdpTcp.AudioEnumeratorDll', CL, 'HKLM',
+              REG_RDP_TCP, 'AudioEnumeratorDll', 'REG_SZ', Original, FILE_ENDPWRAP);
+          end
+          else
+            LogWarn('HomeExtras: could not set AudioEnumeratorDll to ' + FILE_ENDPWRAP);
+        end
+        else
+        begin
+          // Fail closed: nothing points at the two files now, so put System32 back
+          // the way it was instead of leaving unreferenced DLLs there. The file
+          // sections are dropped again so the changes file only ever describes
+          // changes that are really in place.
+          LogWarn('HomeExtras: ' + SysEndpWrap + ' did not load in a 64-bit process - ' +
+            'AudioEnumeratorDll was left as it was and the copies were rolled back');
+          LogAudit('file-op', 'loadtest', SysEndpWrap, 'failed', 'home-audio-recording-redirection');
+          RestoreFileFromChanges('File.System32.EndpWrap');
+          RestoreFileFromChanges('File.System32.Zydis');
+          ChangesFileRemoveSection('File.System32.EndpWrap');
+          ChangesFileRemoveSection('File.System32.Zydis');
+        end;
+      end;
+    end;
+
+    // --- The three group policy values UmWrap's USB redirection needs ---------
+    // Machine-wide values under SOFTWARE\Policies. What each one held before is read
+    // first and recorded, so the uninstall puts back what this machine really had.
+    Original := CHG_ABSENT;
+    if RegQueryDWordValue(HKLM, REG_DEVICE_INSTALL_POLICY, 'AllowRemoteRPC', Old) then
+      Original := IntToStr(Old);
+    if RegApplyDWord(HKLM, REG_DEVICE_INSTALL_POLICY, 'AllowRemoteRPC', 1,
+      'home-usb-redirection-policy') then
+    begin
+      LogInfo('HomeExtras: AllowRemoteRPC=1 (Allow remote access to the Plug and Play interface: Enabled)');
+      CL.Clear;
+      AddChangeComment(CL, 'What: group policy "Allow remote access to the Plug and Play interface".');
+      AddChangeComment(CL, 'Why:  UmWrap''s USB redirection needs it; with it off nothing can reach');
+      AddChangeComment(CL, '      a USB device across the Remote Desktop session.');
+      AddChangeComment(CL, '      (TermWrap README, "Enable USB redirection")');
+      RecordRegistryChange('Registry.DeviceInstall.AllowRemoteRPC', CL, 'HKLM',
+        REG_DEVICE_INSTALL_POLICY, 'AllowRemoteRPC', 'REG_DWORD', Original, '1');
+    end
+    else
+      LogWarn('HomeExtras: could not set AllowRemoteRPC=1');
+
+    Original := CHG_ABSENT;
+    if RegQueryDWordValue(HKLM, REG_TS_POLICIES, 'fDisablePNPRedir', Old) then
+      Original := IntToStr(Old);
+    if RegApplyDWord(HKLM, REG_TS_POLICIES, 'fDisablePNPRedir', 0,
+      'home-usb-redirection-policy') then
+    begin
+      LogInfo('HomeExtras: fDisablePNPRedir=0 (Do not allow supported Plug and Play device redirection: Disabled)');
+      CL.Clear;
+      AddChangeComment(CL, 'What: group policy "Do not allow supported Plug and Play device');
+      AddChangeComment(CL, '      redirection" - set to Disabled.');
+      AddChangeComment(CL, 'Why:  the same USB redirection requirement as AllowRemoteRPC above.');
+      RecordRegistryChange('Registry.TerminalServices.fDisablePNPRedir', CL, 'HKLM',
+        REG_TS_POLICIES, 'fDisablePNPRedir', 'REG_DWORD', Original, '0');
+    end
+    else
+      LogWarn('HomeExtras: could not set fDisablePNPRedir=0');
+
+    Original := CHG_ABSENT;
+    if RegQueryDWordValue(HKLM, REG_TS_CLIENT_POLICY, 'fUsbRedirectionEnableMode', Old) then
+      Original := IntToStr(Old);
+    if RegApplyDWord(HKLM, REG_TS_CLIENT_POLICY, 'fUsbRedirectionEnableMode',
+      USB_REDIRECTION_MODE_ADMINS_AND_USERS, 'home-usb-redirection-policy') then
+    begin
+      LogInfo('HomeExtras: fUsbRedirectionEnableMode=' +
+        IntToStr(USB_REDIRECTION_MODE_ADMINS_AND_USERS) +
+        ' (Allow RDP redirection of other supported RemoteFX USB devices: Enabled, administrators and users)');
+      CL.Clear;
+      AddChangeComment(CL, 'What: group policy "Allow RDP redirection of other supported RemoteFX');
+      AddChangeComment(CL, '      USB devices from this computer" - Enabled.');
+      AddChangeComment(CL, 'Why:  the same USB redirection requirement as AllowRemoteRPC above.');
+      AddChangeComment(CL, '      ' + IntToStr(USB_REDIRECTION_MODE_ADMINS_AND_USERS) +
+        ' = administrators and users (1 would be administrators only).');
+      RecordRegistryChange('Registry.TerminalServices.Client.fUsbRedirectionEnableMode', CL,
+        'HKLM', REG_TS_CLIENT_POLICY, 'fUsbRedirectionEnableMode', 'REG_DWORD', Original,
+        IntToStr(USB_REDIRECTION_MODE_ADMINS_AND_USERS));
+    end
+    else
+      LogWarn('HomeExtras: could not set fUsbRedirectionEnableMode');
+  finally
+    CL.Free;
+  end;
+
+  LogExit('ApplyHomeEditionExtras');
+end;
+
+// ---------------------------------------------------------------------------
+// RESTORE WHAT THE CHANGES FILE RECORDS
+// ---------------------------------------------------------------------------
+// Puts back every change {app}\system-changes.ini describes. Nothing here names an
+// item: it walks the file, so what is recorded today (the Windows Home extras - two
+// service hooks, three policy values, two DLLs in System32) and whatever the
+// installer starts recording there later, on any edition, is restored the same way.
+// Called from the installer's own Uninstall mode and from the standard Inno
+// uninstaller, so it must be safe to run twice and must do nothing on a machine
+// nothing was recorded on.
+procedure RestoreRecordedChanges;
+var
+  ChangesFile: string;
+  UmRdpHookRecorded: Boolean;
+  State: Cardinal;
+begin
+  LogEntry('RestoreRecordedChanges');
+  ChangesFile := ChangesFilePath;
+  if not FileExists(ChangesFile) then
+  begin
+    LogDebug('RestoreRecordedChanges: no ' + FILE_SYSTEM_CHANGES + ' at ' + ChangesFile +
+      ' - nothing was recorded, nothing to restore');
+    LogExit('RestoreRecordedChanges');
+    exit;
+  end;
+
+  // If the UmRdpService hook is in the file, that service has to load its DLL again
+  // for the restore to take effect.
+  UmRdpHookRecorded := ChangesFileHasSection('Registry.UmRdpService.ServiceDll');
+
+  LogSectionHeader('RESTORING WHAT IS RECORDED IN ' + FILE_SYSTEM_CHANGES);
+  LogKeyValue('ChangesFile', ChangesFile);
+  if RestoreAllChanges then
+  begin
+    LogInfo('RestoreRecordedChanges: every recorded change was put back - removing ' + ChangesFile);
+    DeleteFile(ChangesFile);
+    if DirExists(ChangesBackupDir) then
+      DelTree(ChangesBackupDir, True, True, True);
+  end
+  else
+    LogWarn('RestoreRecordedChanges: at least one recorded change was NOT put back - ' +
+      ChangesFile + ' is kept so the rest can be restored by hand');
+
+  if UmRdpHookRecorded then
+  begin
+    State := 0;
+    if WinQueryServiceState('TermService', State) and (State = SVC_STATE_RUNNING) then
+    begin
+      SvcStop('UmRdpService', PS_TIMEOUT_QUERY);
+      if SvcStart('UmRdpService', PS_TIMEOUT_QUERY) then
+        LogInfo('RestoreRecordedChanges: UmRdpService restarted on the restored DLL')
+      else
+        LogWarn('RestoreRecordedChanges: UmRdpService did not reach RUNNING - a restart may be needed');
+    end
+    else
+      LogInfo('RestoreRecordedChanges: UmRdpService loads the restored DLL when Remote Desktop Services starts');
+  end;
+
+  LogExit('RestoreRecordedChanges');
 end;
 
 function ShouldApplyRegistryEntries: Boolean;
@@ -14286,6 +15313,14 @@ begin
       
       // No TermWrap uninstall step configured: restore defaults and remove payload
       SetStepInProgress(StepRemoveFolder, TXT_RemoveFolder);
+      // Everything the changes file records is restored FIRST: today that is the
+      // Windows Home extras (two service hooks, three policy values, two System32
+      // DLLs) and later whatever else the installer starts recording there. It has
+      // to run before the hard-coded stock values below, or those would overwrite
+      // the hooks and the restore would find nothing that still matches what the
+      // installer wrote. It also has to run before the folder is removed - the
+      // changes file lives there. A no-op on a machine nothing was recorded on.
+      RestoreRecordedChanges;
       RegApplyString(HKLM, REG_TERMSERVICE_PARAMS, 'ServiceDll',
         ExpandConstant('{sys}\termsrv.dll'), 'uninstall-restore-stock-dll');
       RegApplyString(HKLM, REG_UMRDPSERVICE_PARAMS, 'ServiceDll',
@@ -14298,6 +15333,11 @@ begin
       
       SetStepInProgress(StepStartSvc, TXT_RestartSvc);
       StartTermService;
+      // UmRdpService is only a dependent of TermService, so starting TermService
+      // does not start it. It was stopped with TermService at the top of this flow
+      // and its DLL was just restored, so bring it back up on that DLL.
+      if not SvcStart('UmRdpService', PS_TIMEOUT_QUERY) then
+        LogWarn('Uninstall: UmRdpService did not start after the restore - a restart may be needed');
       SetStepDone(StepStartSvc, TXT_RestartSvc);
     end
     // Edit System-wide settings: deferred to ssPostInstall
@@ -14712,8 +15752,12 @@ begin
       // Ensure TermService runs under the expected service account.
       EnsureTermServiceRunsAsNetworkService;
 
-      // Ensure UmRdpService is set to automatic startup
-      EnsureUmRdpServiceAutomatic;
+
+      // Windows Home only: UmWrap.dll (camera and USB redirection) and EndpWrap.dll
+      // (audio recording redirection) - the two components Home ships without. Runs
+      // here because TermService and UmRdpService are stopped by now, so the hooks
+      // written here are the ones the services load when they start again below.
+      ApplyHomeEditionExtras;
 
       // Don't start the service yet - wait until all users are created
       SetStepDone(StepConfigureService, TXT_ConfigureService);
@@ -14837,6 +15881,17 @@ begin
         SetStepDone(StepStartSvc, TXT_StartSvc); // Mark as done even if failed (might already be running)
         SleepWithUI(SLEEP_LONG); // Give extra time if service had issues
       end;
+
+      // Windows Home: UmWrap.dll is UmRdpService's ServiceDll, and UmRdpService was
+      // stopped together with TermService before that hook was written. Start it again
+      // so the hook actually loads (SvcStart treats "already running" as success).
+      if UmWrapHooked then
+      begin
+        if SvcStart('UmRdpService', PS_TIMEOUT_QUERY) then
+          LogInfo('HomeExtras: UmRdpService is running with UmWrap.dll (camera and USB redirection active)')
+        else
+          LogWarn('HomeExtras: UmRdpService did not reach RUNNING after the UmWrap hook was written - a restart may be needed');
+      end;
     end;
     
     // Pre-trust for current user in all Install sub-flows (AFTER service starts if applicable)
@@ -14930,6 +15985,13 @@ begin
     end
     else
       LogDebug('Uninstall: no LocalDevices pre-trust entry to remove');
+
+    // Undo everything {app}\system-changes.ini records - today the Windows Home
+    // extras (two service hooks, three policy values, two DLLs in System32), later
+    // whatever else the installer records there. The file still exists at this point
+    // (the uninstaller removes the installed files after this step), so a machine
+    // nothing was recorded on is a no-op and running it twice is safe.
+    RestoreRecordedChanges;
   end;
 end;
 

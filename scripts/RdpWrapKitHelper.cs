@@ -26,6 +26,11 @@
 //                                install language (registry + kernel32, no shell
 //                                out); key=value lines on stdout, or in the file
 //                                when a path is given
+//   --loadtest <dll>             load a DLL in THIS process and unload it again, to
+//                                prove it really loads before the installer points
+//                                Windows at it (the audio enumerator DLL on Windows
+//                                Home). Setup.exe is 32-bit and cannot load a 64-bit
+//                                DLL at all, which is why the check lives here
 //   --help                       usage screen (also -h, -?, /?)
 //
 // The bare-path form is retained so existing callers keep working, and
@@ -40,6 +45,7 @@
 //   5  = Internal error / exception
 //   6  = Could not log on as the target user (--protect-for)
 //   7  = DPAPI protection under impersonation failed (--protect-for)
+//   8  = DLL did not load (--loadtest)
 //   99 = Invalid arguments
 //
 // Build:
@@ -134,9 +140,9 @@ using System.Text.RegularExpressions;
 [assembly: AssemblyCompany("RDPWrapKit")]
 [assembly: AssemblyProduct("RDPWrapKit Installer")]
 [assembly: AssemblyCopyright("Copyright © 2024-2026 RDPWrapKit Contributors")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyInformationalVersion("1.2.0")]
 
 namespace RdpWrapKit
 {
@@ -148,7 +154,7 @@ namespace RdpWrapKit
         // identity lives in exactly one place (this file is also embedded in the
         // installer, where a stale name is hard to spot).
         private const string PROGRAM_NAME = "RdpWrapKitHelper";
-        private const string PROGRAM_VERSION = "1.1.0";
+        private const string PROGRAM_VERSION = "1.2.0";
 
         private const string CERT_SUBJECT = "CN=RDPWrapKit: Only trust if connecting to 127.0.0.2";
 
@@ -1209,6 +1215,60 @@ namespace RdpWrapKit
         // When a language id cannot be mapped to a name, Lang falls back to the raw
         // id ("0x1009"). That is the same value HKLM\SYSTEM\CurrentControlSet\
         // Control\Nls\Language\InstallLanguage holds, so the two agree in a log.
+        // ---- 64-bit DLL load check (--loadtest) ------------------------------
+        // Invoked as:  RdpWrapKitHelper.exe --loadtest <dll-path>
+        //
+        // EndpWrap.dll replaces the audio enumerator DLL (RDP-Tcp\AudioEnumeratorDll),
+        // which Windows loads by name in EVERY process that plays or records remote
+        // audio. A DLL that cannot load would therefore take remote audio away from
+        // every one of those programs, so the installer proves it loads before it
+        // points Windows at it.
+        //
+        // This has to happen in a 64-bit process: Setup.exe is 32-bit, and a 32-bit
+        // LoadLibrary on a 64-bit DLL fails with ERROR_BAD_EXE_FORMAT (193) however
+        // good the file is. The helper is AnyCPU, so on 64-bit Windows this is the
+        // 64-bit process that can answer the question - and BITS= in the output says
+        // which process actually answered.
+        //
+        // One machine-readable line on stdout:
+        //   LOADTEST|RESULT=<OK|FAIL>|BITS=<32|64>|WIN32=<error code>|PATH=<path>
+        // Exit codes: 0 = loaded, 8 = did not load, 2 = file missing, 99 = bad args.
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibraryW(string path);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FreeLibrary(IntPtr handle);
+
+        private static int RunLoadTest(string dllPath)
+        {
+            string bits = (IntPtr.Size == 8) ? "64" : "32";
+            if (string.IsNullOrEmpty(dllPath))
+            {
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: --loadtest requires a DLL path");
+                return 99;
+            }
+            if (!File.Exists(dllPath))
+            {
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: File not found: " + dllPath);
+                Console.WriteLine("LOADTEST|RESULT=FAIL|BITS=" + bits + "|WIN32=2|PATH=" + dllPath);
+                return 2;
+            }
+
+            IntPtr handle = LoadLibraryW(dllPath);
+            if (handle == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: " + dllPath + " did not load (Win32 error " + err + ")");
+                Console.WriteLine("LOADTEST|RESULT=FAIL|BITS=" + bits + "|WIN32=" + err + "|PATH=" + dllPath);
+                return 8;
+            }
+
+            // Unload again: the check must not leave a patch applied to this process.
+            FreeLibrary(handle);
+            Console.WriteLine("LOADTEST|RESULT=OK|BITS=" + bits + "|WIN32=0|PATH=" + dllPath);
+            return 0;
+        }
+
         private const int LOCALE_NAME_MAX_LENGTH = 85;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -1570,6 +1630,10 @@ namespace RdpWrapKit
             writer.WriteLine("      as key=value lines (Caption, DisplayVersion, Build, UBR,");
             writer.WriteLine("      Lang, LangId, UserLang, UserLangId). Stdout when no");
             writer.WriteLine("      output file is given.");
+            writer.WriteLine("  " + PROGRAM_NAME + ".exe --loadtest <dll-path>");
+            writer.WriteLine("      Load a DLL in this process, then unload it again (proves it");
+            writer.WriteLine("      loads before Windows is pointed at it). BITS= in the output");
+            writer.WriteLine("      says which kind of process answered.");
             writer.WriteLine("  " + PROGRAM_NAME + ".exe --help");
             writer.WriteLine("      Show this screen.");
             writer.WriteLine();
@@ -1577,6 +1641,7 @@ namespace RdpWrapKit
             writer.WriteLine("            3 bad RDP field, 4 signing failed, 5 exception,");
             writer.WriteLine("            6 target-user logon failed (--protect-for),");
             writer.WriteLine("            7 DPAPI under impersonation failed (--protect-for),");
+            writer.WriteLine("            8 DLL did not load (--loadtest),");
             writer.WriteLine("            99 bad arguments.");
         }
 
@@ -1637,6 +1702,12 @@ namespace RdpWrapKit
                 {
                     string osInfoOutPath = args.Length >= 2 ? args[1].Trim('"') : "";
                     return RunOsInfo(osInfoOutPath);
+                }
+
+                if (args.Length >= 1 && string.Equals(args[0], "--loadtest", StringComparison.OrdinalIgnoreCase))
+                {
+                    string loadTestPath = args.Length >= 2 ? args[1].Trim('"') : "";
+                    return RunLoadTest(loadTestPath);
                 }
 
                 // "--sign <file>" is the explicit spelling of the bare-path default.
