@@ -22,6 +22,10 @@
 //                                (fixes "The connection was denied because the
 //                                user account is not authorized for remote
 //                                login", ERROR_LOGON_NOT_GRANTED / 1327)
+//   --osinfo [out-file]          friendly Windows product name + build + the OS
+//                                install language (registry + kernel32, no shell
+//                                out); key=value lines on stdout, or in the file
+//                                when a path is given
 //   --help                       usage screen (also -h, -?, /?)
 //
 // The bare-path form is retained so existing callers keep working, and
@@ -109,6 +113,7 @@
 //    Encoded as UTF-16LE (no BOM).
 // =============================================================================
 
+using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -1162,6 +1167,178 @@ namespace RdpWrapKit
             return 0;
         }
 
+        // =========================================================================
+        // --osinfo [out-file]
+        // =========================================================================
+        // Feeds the "Windows Version" row of the Show RDP Info page, which is what
+        // users paste into a bug report when they are told to do a repair install.
+        // Nothing here shells out to PowerShell/WMI; two registry reads and two
+        // kernel32 calls answer it.
+        //
+        // TWO FACTS DECIDE THE OUTPUT:
+        //
+        //   1. HKLM\...\CurrentVersion\ProductName has not been maintained since
+        //      Windows 10: on Windows 11 it still reads "Windows 10 Pro". WMI's
+        //      Win32_OperatingSystem.Caption (the string PowerShell prints) only
+        //      looks right because the WMI provider applies its own branding, and
+        //      WMI is exactly what is unreliable on the stripped images reported in
+        //      the field. The build number is the reliable discriminator: 22000 and
+        //      up is Windows 11. Server SKUs carry their own ProductName ("Windows
+        //      Server 2025 Datacenter") and must never be rewritten.
+        //
+        //   2. The language tag is the OS *install/display* language
+        //      (GetSystemDefaultUILanguage), NOT the user's regional format
+        //      (Get-Culture, HKCU\Control Panel\International\LocaleName). A repair
+        //      install needs the ISO whose language matches the installed system
+        //      language and setup.exe compares against that; a user whose regional
+        //      format is fr-CA on an en-US Windows still needs the English ISO, and
+        //      reporting fr-CA there would send them to the wrong download. The
+        //      user's regional format is reported separately as UserLang so the
+        //      installer log shows both whenever they diverge.
+        //
+        // Output is key=value per line so the installer can grow to new fields
+        // without a positional parser, and so the raw text can be logged verbatim:
+        //   Caption=Windows 11 Pro
+        //   DisplayVersion=24H2
+        //   Build=26100
+        //   UBR=2314
+        //   Lang=en-CA
+        //   LangId=0x1009
+        //   UserLang=en-US
+        //   UserLangId=0x0409
+        // When a language id cannot be mapped to a name, Lang falls back to the raw
+        // id ("0x1009"). That is the same value HKLM\SYSTEM\CurrentControlSet\
+        // Control\Nls\Language\InstallLanguage holds, so the two agree in a log.
+        private const int LOCALE_NAME_MAX_LENGTH = 85;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern int LCIDToLocaleName(uint locale, StringBuilder localeName,
+            int cchLocaleName, uint dwFlags);
+
+        [DllImport("kernel32.dll")]
+        private static extern ushort GetSystemDefaultUILanguage();
+
+        [DllImport("kernel32.dll")]
+        private static extern ushort GetUserDefaultUILanguage();
+
+        private static int RunOsInfo(string outPath)
+        {
+            // An empty path means "write the lines to stdout": the installer
+            // captures stdout through its normal command runner, so it needs no
+            // capture file of its own. A path is kept for manual runs and for the
+            // --list-users-style callers.
+            string caption = "";
+            string displayVersion = "";
+            string build = "";
+            string ubr = "";
+
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion", false))
+                {
+                    if (key != null)
+                    {
+                        caption = Convert.ToString(key.GetValue("ProductName", ""));
+                        displayVersion = Convert.ToString(key.GetValue("DisplayVersion", ""));
+                        if (displayVersion.Length == 0)
+                            displayVersion = Convert.ToString(key.GetValue("ReleaseId", ""));
+                        build = Convert.ToString(key.GetValue("CurrentBuildNumber", ""));
+                        if (build.Length == 0)
+                            build = Convert.ToString(key.GetValue("CurrentBuild", ""));
+                        object ubrValue = key.GetValue("UBR", null);
+                        if (ubrValue != null)
+                            ubr = Convert.ToString(ubrValue);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // A locked-down hive must not lose the language below, which is the
+                // part a repair-install decision actually depends on.
+                Console.Error.WriteLine(PROGRAM_NAME + ": WARN: CurrentVersion read failed: " + ex.Message);
+            }
+
+            caption = caption.Trim();
+            if (caption.StartsWith("Microsoft ", StringComparison.OrdinalIgnoreCase))
+                caption = caption.Substring("Microsoft ".Length).Trim();
+            caption = ApplyWindows11Branding(caption, build);
+
+            ushort systemLangId = GetSystemDefaultUILanguage();
+            ushort userLangId = GetUserDefaultUILanguage();
+
+            List<string> lines = new List<string>();
+            lines.Add("Caption=" + caption);
+            lines.Add("DisplayVersion=" + displayVersion.Trim());
+            lines.Add("Build=" + build.Trim());
+            lines.Add("UBR=" + ubr.Trim());
+            lines.Add("Lang=" + LanguageIdToTag(systemLangId));
+            lines.Add("LangId=" + FormatLanguageId(systemLangId));
+            lines.Add("UserLang=" + LanguageIdToTag(userLangId));
+            lines.Add("UserLangId=" + FormatLanguageId(userLangId));
+
+            if (string.IsNullOrEmpty(outPath))
+            {
+                for (int i = 0; i < lines.Count; i++)
+                    Console.WriteLine(lines[i]);
+            }
+            else
+            {
+                File.WriteAllLines(outPath, lines.ToArray(), new UTF8Encoding(true));
+            }
+
+            Console.Error.WriteLine("OSINFO|RESULT=OK|CAPTION=" + caption +
+                "|BUILD=" + build.Trim() + "|LANG=" + LanguageIdToTag(systemLangId));
+            return 0;
+        }
+
+        // ProductName says "Windows 10 ..." on every Windows 11 image. The build
+        // number is the only trustworthy discriminator, so upgrade the brand name
+        // there and leave every other product (Windows Server, LTSC, ...) alone.
+        private static string ApplyWindows11Branding(string caption, string build)
+        {
+            if (caption.Length == 0)
+                return caption;
+            if (!caption.StartsWith("Windows 10 ", StringComparison.OrdinalIgnoreCase))
+                return caption;
+
+            int buildNumber;
+            if (!int.TryParse(build.Trim(), out buildNumber))
+                return caption;
+            if (buildNumber < 22000)
+                return caption;
+
+            return "Windows 11 " + caption.Substring("Windows 10 ".Length);
+        }
+
+        // GetSystemDefaultUILanguage/GetUserDefaultUILanguage return a LANGID, and a
+        // LANGID is a valid LCID for the default sort order, so LCIDToLocaleName maps
+        // it to the BCP-47 name the Microsoft download page lists ("en-CA").
+        private static string LanguageIdToTag(ushort languageId)
+        {
+            try
+            {
+                StringBuilder buffer = new StringBuilder(LOCALE_NAME_MAX_LENGTH);
+                if (LCIDToLocaleName(languageId, buffer, buffer.Capacity, 0) > 0)
+                {
+                    string tag = buffer.ToString().Trim();
+                    if (tag.Length > 0)
+                        return tag;
+                }
+            }
+            catch (Exception)
+            {
+                // Fall through: the hex form below is still actionable.
+            }
+
+            return FormatLanguageId(languageId);
+        }
+
+        private static string FormatLanguageId(ushort languageId)
+        {
+            return "0x" + languageId.ToString("X4");
+        }
+
         // Level 0 is used for the enumeration itself because it is the only level
         // whose record shape is fixed by the ABI: one LPWSTR per entry, so the
         // stride is exactly one pointer. The level-2 record length differs between
@@ -1388,6 +1565,11 @@ namespace RdpWrapKit
             writer.WriteLine("      DPAPI-protect with machine scope: any local account can decrypt.");
             writer.WriteLine("  " + PROGRAM_NAME + ".exe --grant-rdp-right <user>");
             writer.WriteLine("      Grant SeRemoteInteractiveLogonRight / clear the Deny twin for <user>.");
+            writer.WriteLine("  " + PROGRAM_NAME + ".exe --osinfo [out-file]");
+            writer.WriteLine("      Write the Windows product name, build and install language");
+            writer.WriteLine("      as key=value lines (Caption, DisplayVersion, Build, UBR,");
+            writer.WriteLine("      Lang, LangId, UserLang, UserLangId). Stdout when no");
+            writer.WriteLine("      output file is given.");
             writer.WriteLine("  " + PROGRAM_NAME + ".exe --help");
             writer.WriteLine("      Show this screen.");
             writer.WriteLine();
@@ -1449,6 +1631,12 @@ namespace RdpWrapKit
                 {
                     string usersOutPath = args.Length >= 2 ? args[1].Trim('"') : "";
                     return RunListUsers(usersOutPath);
+                }
+
+                if (args.Length >= 1 && string.Equals(args[0], "--osinfo", StringComparison.OrdinalIgnoreCase))
+                {
+                    string osInfoOutPath = args.Length >= 2 ? args[1].Trim('"') : "";
+                    return RunOsInfo(osInfoOutPath);
                 }
 
                 // "--sign <file>" is the explicit spelling of the bare-path default.

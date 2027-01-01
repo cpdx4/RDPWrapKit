@@ -377,6 +377,12 @@ var
   StepQuickFixes: TLabel;
   StepAccountNeverExpires: TLabel;
   StepRemoveUsers: TLabel;
+  // Show RDP Info "Windows Version" text, e.g.
+  // 'Windows 11 Pro 24H2 (10.0.26100.2314) [en-CA]'. Resolved once per session:
+  // the answer cannot change while Setup runs, and the page is re-entered on
+  // every Back/Next, so the helper must not be respawned per visit.
+  CachedWindowsVersionText: string;
+  CachedWindowsVersionResolved: Boolean;
   SelectedInstallMode: Integer;  // installModeInstall, installModeEditShortcuts, installModeEditSystemwideSettings, installModeUninstall, installModeRemoveUsers
   RemoveUsersUsersList: TStringList;        // login usernames for remove-users page
   RemoveUsersUsersDisplay: TStringList;      // display labels (email if online account, else same as username)
@@ -4169,6 +4175,57 @@ begin
     Result := Fallback;
 end;
 
+// Product name with Windows 11 branding applied.
+//
+// HKLM\...\CurrentVersion\ProductName has not been maintained since Windows 10:
+// on Windows 11 it still reads "Windows 10 Pro". WMI's Win32_OperatingSystem
+// Caption (the string PowerShell prints) only looks right because the WMI
+// provider applies its own branding, and WMI is what the field logs show as
+// missing on stripped images. The build number is the reliable discriminator:
+// 22000 and up is Windows 11. Server SKUs carry their own ProductName
+// ("Windows Server 2025 Datacenter") and are never rewritten. The same rule
+// lives in RdpWrapKitHelper.cs (--osinfo) so both sources agree.
+function WindowsProductNameFromRegistry: string;
+var
+  Caption: string;
+  BuildNum: Integer;
+begin
+  Caption := Trim(SafeRegString(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'ProductName', ''));
+  if Copy(Lowercase(Caption), 1, 10) = 'microsoft ' then
+    Caption := Trim(Copy(Caption, 11, Length(Caption)));
+  BuildNum := StrToIntDef(Trim(SafeRegString(HKLM,
+    'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'CurrentBuildNumber', '')), 0);
+  if (BuildNum >= 22000) and (Copy(Lowercase(Caption), 1, 11) = 'windows 10 ') then
+    Caption := 'Windows 11 ' + Copy(Caption, 12, Length(Caption));
+  Result := Caption;
+end;
+
+// '0x' + the hex language id from Nls\Language\InstallLanguage ('0409' ->
+// '0x0409'). '' when the value is missing or not hexadecimal. This is the
+// fallback for the language tag when the helper cannot map the id to a BCP-47
+// name such as 'en-CA'. The value is already hex text, so no conversion is
+// needed - which also keeps this usable from LogSystemInfo, well before the
+// numeric formatting helpers later in this script.
+function WindowsLanguageIdFromRegistry: string;
+var
+  Raw, Ch: string;
+  i: Integer;
+begin
+  Result := '';
+  Raw := Trim(SafeRegString(HKLM, 'SYSTEM\CurrentControlSet\Control\Nls\Language', 'InstallLanguage', ''));
+  if Raw = '' then
+    exit;
+  for i := 1 to Length(Raw) do
+  begin
+    Ch := Lowercase(Copy(Raw, i, 1));
+    if not (((Ch >= '0') and (Ch <= '9')) or ((Ch >= 'a') and (Ch <= 'f'))) then
+      exit;
+  end;
+  while Length(Raw) < 4 do
+    Raw := '0' + Raw;
+  Result := '0x' + Uppercase(Raw);
+end;
+
 procedure LogSystemInfo;
 var
   ProductName: string;
@@ -4195,6 +4252,11 @@ begin
     Arch := 'x86';
 
   LogInfo('SystemInfo: OS=' + ProductName + ' Build.UBR=' + BuildNumber + '.' + IntToStr(UBR));
+  // The two values the Show RDP Info page shows and the bug reports are triaged
+  // on: the branded product name (ProductName alone says "Windows 10" on Win11)
+  // and the install language id the repair-install ISO has to match.
+  LogInfo('SystemInfo: Caption=' + WindowsProductNameFromRegistry +
+    ' LangId=' + WindowsLanguageIdFromRegistry);
   if DisplayVersion <> '' then
     LogInfo('SystemInfo: Version=' + DisplayVersion);
   if BuildNumber <> '' then
@@ -11239,6 +11301,148 @@ begin
 end;
 
 // -----------------------------------------------------------------------------
+// WINDOWS VERSION TEXT (helper --osinfo, registry fallback)
+// -----------------------------------------------------------------------------
+// This row is what a user pastes into a bug report, and it also decides which
+// Microsoft ISO they download for a repair install, so two things matter:
+//
+//   1. The name must read "Windows 11 Pro" - see WindowsProductNameFromRegistry
+//      for why the registry alone says "Windows 10 Pro" on Windows 11.
+//   2. The bracketed tag must be the OS *install/display* language ('en-CA'),
+//      not the user's regional format. setup.exe compares the ISO language
+//      against the installed system language, so a fr-CA regional format on an
+//      en-US Windows still needs the English ISO; printing 'fr-CA' would send
+//      that user to the wrong download.
+//
+// RdpWrapKitHelper.exe --osinfo answers both natively (registry + kernel32, no
+// PowerShell/WMI, so nothing depends on the script hosts that are missing on
+// stripped images). The registry path below is the fallback, so a missing or
+// failing helper can never blank the row: it produces the same text with the
+// raw language id ('0x0409') instead of the BCP-47 name.
+
+// Returns the value of "Key=Value" in the helper's key=value output, '' if absent.
+// The helper also prints an "OSINFO|RESULT=OK|..." completion line on stderr, and
+// RunCmdCaptureText merges stderr into the captured text, so only lines whose
+// left-hand side matches a known key are accepted.
+function OsInfoField(const Text, Key: string): string;
+var
+  Lines: TStringList;
+  i, p: Integer;
+  Line: string;
+begin
+  Result := '';
+  if Text = '' then
+    exit;
+  Lines := TStringList.Create;
+  try
+    Lines.Text := Text;
+    for i := 0 to Lines.Count - 1 do
+    begin
+      Line := Lines[i];
+      p := Pos('=', Line);
+      if p > 0 then
+      begin
+        if Lowercase(Trim(Copy(Line, 1, p - 1))) = Lowercase(Key) then
+        begin
+          Result := Trim(Copy(Line, p + 1, Length(Line)));
+          exit;
+        end;
+      end;
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+// Assembles 'Windows 11 Pro 24H2 (10.0.26100.2314) [en-CA]' from its parts,
+// skipping whatever is unknown. 'Unknown' when even the product name is missing,
+// which is what makes SetShowRDPInfoValueColor paint the row red.
+function BuildWindowsVersionText(const Caption, DisplayVer, BuildStr, UBRStr,
+  LangTag: string): string;
+begin
+  Result := Trim(Caption);
+  if Result = '' then
+    Result := 'Unknown';
+  if DisplayVer <> '' then
+    Result := Result + ' ' + DisplayVer;
+  if BuildStr <> '' then
+  begin
+    Result := Result + ' (10.0.' + BuildStr;
+    if UBRStr <> '' then
+      Result := Result + '.' + UBRStr;
+    Result := Result + ')';
+  end;
+  if LangTag <> '' then
+    Result := Result + ' [' + LangTag + ']';
+end;
+
+// Returns the composed Show RDP Info "Windows Version" text, resolving it once.
+function GetWindowsVersionText: string;
+var
+  ExePath, OutText, Caption, DisplayVer, BuildStr, UBRStr, LangTag: string;
+  ResultCode: Integer;
+  OpTick, UBR: Cardinal;
+begin
+  if CachedWindowsVersionResolved then
+  begin
+    Result := CachedWindowsVersionText;
+    exit;
+  end;
+
+  Caption := '';
+  DisplayVer := '';
+  BuildStr := '';
+  UBRStr := '';
+  LangTag := '';
+  OutText := '';
+  ResultCode := -1;
+  OpTick := GetTickCount;
+
+  // Primary: one helper spawn (registry + kernel32, no PowerShell/WMI).
+  ExePath := ExpandConstant('{tmp}\' + HELPER_EXE);
+  if FileExists(ExePath) then
+  begin
+    OutText := RunCmdCaptureText('"' + ExePath + '" --osinfo', 'osinfo', PS_TIMEOUT_NET, ResultCode);
+    Caption := OsInfoField(OutText, 'Caption');
+    DisplayVer := OsInfoField(OutText, 'DisplayVersion');
+    BuildStr := OsInfoField(OutText, 'Build');
+    UBRStr := OsInfoField(OutText, 'UBR');
+    LangTag := OsInfoField(OutText, 'Lang');
+    LogDebug('GetWindowsVersionText: ' + HELPER_EXE + ' --osinfo exit=' + IntToStr(ResultCode) +
+      ' caption="' + Caption + '" build="' + BuildStr + '" lang="' + LangTag +
+      '" userLang="' + OsInfoField(OutText, 'UserLang') + '"' +
+      ' [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
+  end
+  else
+    LogWarn('GetWindowsVersionText: ' + HELPER_EXE + ' not found in {tmp} - using the registry fallback');
+
+  // Fallback / gap fill: the registry supplies whatever the helper did not.
+  if Caption = '' then
+    Caption := WindowsProductNameFromRegistry;
+  if DisplayVer = '' then
+  begin
+    DisplayVer := SafeRegString(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'DisplayVersion', '');
+    if DisplayVer = '' then
+      DisplayVer := SafeRegString(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'ReleaseId', '');
+  end;
+  if BuildStr = '' then
+    BuildStr := SafeRegString(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'CurrentBuildNumber', '');
+  if UBRStr = '' then
+  begin
+    UBR := SafeRegDword(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'UBR', 0);
+    if UBR > 0 then
+      UBRStr := IntToStr(UBR);
+  end;
+  if LangTag = '' then
+    LangTag := WindowsLanguageIdFromRegistry;
+
+  Result := BuildWindowsVersionText(Caption, DisplayVer, BuildStr, UBRStr, LangTag);
+  CachedWindowsVersionText := Result;
+  CachedWindowsVersionResolved := True;
+  LogInfo('WindowsVersion: ' + Result);
+end;
+
+// -----------------------------------------------------------------------------
 // RDP LISTENER PROBE (netstat, no script host)
 // -----------------------------------------------------------------------------
 // The Show RDP Info page answers "is RDP listening?" from netstat, a tiny
@@ -12456,11 +12660,15 @@ begin
     else
       LabelColor := clBlack;
 
-    leftPos := ScaleX(20);
+    // Indents are tighter than they look: the Windows Version value is a full
+    // sentence ('Windows 11 Pro 24H2 (10.0.26100.2314) [en-CA]') and it still has
+    // to sit on one line next to its label. The name column only needs to fit the
+    // longest caption ('Wrapper file info:').
+    leftPos := ScaleX(14);
     topPos := ScaleY(5);
-    childIndent := ScaleX(16);
+    childIndent := ScaleX(10);
     childLeft := leftPos + childIndent;
-    valueLeft := childLeft + ScaleX(140);
+    valueLeft := childLeft + ScaleX(104);
 
     // --- System Status header (moved from Edit System-wide RDP Settings page) ---
     lblSysHeader := TLabel.Create(Page_ShowRDPInfo);
@@ -12482,12 +12690,26 @@ begin
     lblWinVerName.ParentFont := False;
     lblWinVerName.Font.Color := LabelColor;
     lblWinVerName.Transparent := True;
+    // Every status VALUE is bold: this page gets screenshotted and re-compressed
+    // in chat, and thin 9pt white text on the dark wizard style turns to grey
+    // mush. seFont is removed for the same reason the red hints below do it - a
+    // VCL style repaint silently drops a custom font on refresh.
+    //
+    // This value stays on the label's own row and is never wrapped: it is one
+    // line ('Windows 11 Pro 24H2 (10.0.26100.2314) [en-CA]'). AutoSize is left at
+    // its default (True) and WordWrap off, so the label sizes itself to the text
+    // and cannot break onto a second line; the value column is ~376px wide at
+    // 100% DPI (surface 516) for a ~296px string. The natural width is logged by
+    // PopulateCurrentPage, so any future captions that outgrow the column show up
+    // in the install log instead of silently clipping.
     lblWinVer := TLabel.Create(Page_ShowRDPInfo);
     lblWinVer.Parent := Page_ShowRDPInfo.Surface;
     lblWinVer.Left := valueLeft;
     lblWinVer.Top := topPos;
     lblWinVer.Caption := '...';
     lblWinVer.ParentFont := False;
+    lblWinVer.StyleElements := lblWinVer.StyleElements - [seFont];
+    lblWinVer.Font.Style := [fsBold];
     lblWinVer.Font.Color := LabelColor;
     lblWinVer.Transparent := True;
     topPos := topPos + ScaleY(18);
@@ -12506,6 +12728,8 @@ begin
     lblRDPService.Top := topPos;
     lblRDPService.Caption := '...';
     lblRDPService.ParentFont := False;
+    lblRDPService.StyleElements := lblRDPService.StyleElements - [seFont];
+    lblRDPService.Font.Style := [fsBold];
     lblRDPService.Font.Color := LabelColor;
     lblRDPService.Transparent := True;
     topPos := topPos + ScaleY(18);
@@ -12524,6 +12748,8 @@ begin
     lblWinRDPVer.Top := topPos;
     lblWinRDPVer.Caption := '...';
     lblWinRDPVer.ParentFont := False;
+    lblWinRDPVer.StyleElements := lblWinRDPVer.StyleElements - [seFont];
+    lblWinRDPVer.Font.Style := [fsBold];
     lblWinRDPVer.Font.Color := LabelColor;
     lblWinRDPVer.Transparent := True;
     topPos := topPos + ScaleY(18);
@@ -12542,6 +12768,8 @@ begin
     lblWrapperVer.Top := topPos;
     lblWrapperVer.Caption := '...';
     lblWrapperVer.ParentFont := False;
+    lblWrapperVer.StyleElements := lblWrapperVer.StyleElements - [seFont];
+    lblWrapperVer.Font.Style := [fsBold];
     lblWrapperVer.Font.Color := LabelColor;
     lblWrapperVer.Transparent := True;
     topPos := topPos + ScaleY(18);
@@ -12560,6 +12788,8 @@ begin
     lblListener.Top := topPos;
     lblListener.Caption := '...';
     lblListener.ParentFont := False;
+    lblListener.StyleElements := lblListener.StyleElements - [seFont];
+    lblListener.Font.Style := [fsBold];
     lblListener.Font.Color := LabelColor;
     lblListener.Transparent := True;
     topPos := topPos + ScaleY(26);
@@ -14650,9 +14880,6 @@ var
   ImgTop: Integer;
   IsDuplicatePageEvent: Boolean;
   DeltaMs: Cardinal;
-  DisplayVersion: string;
-  BuildNumberStr: string;
-  UBRVal: Cardinal;
   ServiceStatus: string;
   TermsrvVer: string;
   ServiceDllPath: string;
@@ -15019,19 +15246,19 @@ begin
       SetShowRDPInfoValueColor(lblListener, '--');
     end;
 
-    // System Status — refresh live values each time the page is shown
-    DisplayVersion := SafeRegString(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'DisplayVersion', '');
-    if DisplayVersion = '' then
-      DisplayVersion := SafeRegString(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'ReleaseId', '');
-    BuildNumberStr := SafeRegString(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'CurrentBuildNumber', '');
-    UBRVal := SafeRegDword(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'UBR', 0);
-    if (DisplayVersion <> '') and (BuildNumberStr <> '') then
-      lblWinVer.Caption := 'v' + DisplayVersion + ' 10.0.' + BuildNumberStr + '.' + IntToStr(UBRVal)
-    else if BuildNumberStr <> '' then
-      lblWinVer.Caption := '10.0.' + BuildNumberStr + '.' + IntToStr(UBRVal)
-    else
-      lblWinVer.Caption := 'Unknown';
+    // System Status — refresh live values each time the page is shown.
+    // Windows Version: 'Windows 11 Pro 24H2 (10.0.26100.2314) [en-CA]'.
+    // GetWindowsVersionText composes it once per session (helper --osinfo with a
+    // registry fallback) and caches the result, so the value is the same on every
+    // visit to this page and no helper is respawned on Back/Next.
+    lblWinVer.Caption := GetWindowsVersionText;
     SetShowRDPInfoValueColor(lblWinVer, lblWinVer.Caption);
+    // labelW is the label's natural (AutoSize) width, i.e. the rendered text
+    // width, so a caption that no longer fits the value column is visible here
+    // rather than showing up as clipped text in a screenshot.
+    LogDebug('ShowRDPInfo: Windows Version="' + lblWinVer.Caption +
+      '" labelW=' + IntToStr(lblWinVer.Width) +
+      ' surfaceW=' + IntToStr(Page_ShowRDPInfo.Surface.Width));
 
     ServiceStatus := GetTermServiceStatus;
     ServiceMissing := (ServiceStatus = '');
