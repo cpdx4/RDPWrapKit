@@ -101,8 +101,14 @@ Source: "assets\restore_term_service.reg"; DestDir: "{tmp}"; Flags: ignoreversio
 
 
 [Registry]
-; Enable RDP (fDenyTSConnections=0). Removed on uninstall via uninsdeletevalue.
-Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Terminal Server"; ValueType: dword; ValueName: "fDenyTSConnections"; ValueData: 0; Flags: uninsdeletevalue; Check: ShouldApplyRegistryEntries
+; Intentionally EMPTY. fDenyTSConnections (Enable Remote Desktop) used to be set here
+; with "uninsdeletevalue", which DELETED the value on uninstall instead of putting back
+; what the machine had - and it fired in every mode except Edit Shortcuts, so the Show
+; RDP Info and Quick Fixes modes silently enabled Remote Desktop too.
+; It is now written by the Install TermWrap flow only, through RegApplyAndRecordDWord, so
+; the value is recorded in {app}\system-changes.ini first and the uninstall puts the
+; original back (see "Registry.TerminalServer.fDenyTSConnections" in the ssPostInstall
+; branch of CurStepChanged).
 
 [Run]
 ; Run section is now handled in Code section for proper sequencing
@@ -146,7 +152,6 @@ function IsTermWrapInstalled(): Boolean; forward;
 function GetInstalledTermWrapVersion(): string; forward;
 function GetInstalledTermWrapSize(): string; forward;
 function BoolToStr(Value: Boolean): string; forward;
-procedure EnsureTermServiceRunsAsNetworkService; forward;
 procedure EnsureUmRdpServiceAutomatic; forward;
 function GetTermServiceStatus: string; forward;
 function IsTermServiceInstalled: Boolean; forward;
@@ -195,6 +200,21 @@ procedure LogSim(const ScenarioText: string); forward;
 procedure LogAudit(const Category, Action, Target, AuditResult, Why: string); forward;
 // Defined after the SCM helpers but needed by the polling loops inside them.
 procedure SleepWithUI(Milliseconds: Integer); forward;
+// The changes-file writers live below the certificate work that calls them.
+procedure AddChangeComment(SL: TStringList; const Text: string); forward;
+function StripBom(const S: string): string; forward;
+function ChangeYesNo(const Value: Boolean): string; forward;
+// CopyFlatDir is called by PreserveChangesFile, which is defined before it.
+function CopyFlatDir(const SrcDir, DestDir: string): Boolean; forward;
+// The recorded-write helpers are used by helpers defined above them.
+function RegApplyAndRecordDWord(const Section: string; CommentLines: TStringList;
+  const Root: Integer; const RootName, Key, ValueName: string;
+  const NewValue: Cardinal; const Why: string): Boolean; forward;
+function RegApplyAndRecordString(const Section: string; CommentLines: TStringList;
+  const Root: Integer; const RootName, Key, ValueName, NewValue, Why: string): Boolean; forward;
+procedure RecordCertificateChange(const Section: string; CommentLines: TStringList;
+  const Subject, Thumbprint, CreatedByInstaller, AddedToTrustedRoot,
+  TrustedBefore, TrustedAfter: string); forward;
 
 // Debug-enriched command execution forward declarations
 function RunCmdCapture(const CmdLine, OutTag: string): Integer; forward;
@@ -644,6 +664,22 @@ const
   REG_RDP_TCP = 'SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp';
   REG_TS_POLICIES = 'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services';
   // ---------------------------------------------------------------------------
+  // RAW REGISTRY ACCESS (only for the changes file - see RegQueryValueTypeName)
+  // ---------------------------------------------------------------------------
+  // Inno's Reg* helpers cannot report the TYPE of a value, and a revert has to put
+  // back the type as well as the data (Windows itself stores the TermService
+  // ServiceDll as REG_EXPAND_SZ). These are the Win32 HKEY values, access masks and
+  // REG_* type numbers used by the four advapi32 declarations below.
+  HKCR_HKEY = $80000000;
+  HKCU_HKEY = $80000001;
+  HKLM_HKEY = $80000002;
+  HKU_HKEY  = $80000003;
+  KEY_READ_ACCESS  = $00020019;
+  KEY_WRITE_ACCESS = $00020006;
+  REG_VALUE_TYPE_SZ        = 1;
+  REG_VALUE_TYPE_EXPAND_SZ = 2;
+  REG_VALUE_TYPE_DWORD     = 4;
+  // ---------------------------------------------------------------------------
   // WINDOWS HOME EXTRAS (UmWrap / EndpWrap)
   // ---------------------------------------------------------------------------
   // The registry form of the three group policy settings UmWrap's USB redirection
@@ -690,6 +726,38 @@ const
   // What the file says when a file was already on the machine: its bytes were saved
   // to the backup folder and OriginalBackup names them.
   CHG_PRESENT = 'present';
+  // The registry value types a section can carry. REG_EXPAND_SZ matters: Windows
+  // itself stores the TermService ServiceDll as REG_EXPAND_SZ holding
+  // '%SystemRoot%\System32\termsrv.dll', so a revert has to put back the type as
+  // well as the text instead of silently turning it into a plain REG_SZ.
+  CHG_TYPE_SZ = 'REG_SZ';
+  CHG_TYPE_EXPAND_SZ = 'REG_EXPAND_SZ';
+  CHG_TYPE_DWORD = 'REG_DWORD';
+  // The one place the file spells a boolean in words instead of as the value that
+  // was written (the certificate section - see CHG_CREATED_BY_INSTALLER).
+  CHG_YES = 'yes';
+  CHG_NO = 'no';
+  // [Certificate.Signing] fields: the only change in the file that is neither a
+  // registry value nor a file - a certificate in two stores plus the policy value
+  // that names its thumbprint.
+  CHG_SUBJECT = 'Subject';
+  CHG_THUMBPRINT = 'Thumbprint';
+  CHG_CREATED_BY_INSTALLER = 'CreatedByInstaller';
+  CHG_ADDED_TO_TRUSTED_ROOT = 'AddedToTrustedRoot';
+  CHG_TRUSTED_BEFORE = 'TrustedCertThumbprintsBefore';
+  CHG_TRUSTED_AFTER = 'TrustedCertThumbprintsAfter';
+  // The certificate the installer creates and trusts. The subject says out loud what
+  // the trust is for, so anybody who finds it in certmgr.msc knows what it is.
+  CERT_SIGNING_SUBJECT = 'CN=RDPWrapKit: Only trust if connecting to 127.0.0.2';
+  // The one [Certificate.*] section there is today.
+  CERT_SECTION_SIGNING = 'Certificate.Signing';
+  // The policy value that names trusted RDP publishers (REG_SZ, comma separated).
+  REG_TS_TRUSTED_CERT = 'TrustedCertThumbprints';
+  // A restore that could not put everything back copies the changes file and its
+  // backup folder here (under {commonappdata}) BEFORE the install folder is removed,
+  // so the "the file is kept so the rest can be restored by hand" promise survives
+  // the folder delete.
+  CHANGES_KEEP_BASE = 'RDPWrapKit\unrestored';
   // MoveFileExW flag: delete the file at the next boot. A DLL that a running process
   // has loaded cannot be deleted now, but its delete can be scheduled.
   MOVEFILE_DELAY_UNTIL_REBOOT = 4;
@@ -702,6 +770,9 @@ const
   RDP_MAX_CONNECTIONS_UNLIMITED = 999999;
   // Loopback alias used by TermWrap for local RDP sessions
   RDP_LOOPBACK_IP = '127.0.0.2';
+  // What the RDP client's LocalDevices value holds once the user has ticked
+  // "Don't ask me again" for that address (device/resource trust flag).
+  LOCALDEVICES_TRUST_VALUE = 76;
   // Default RDP window resolution written into generated .rdp shortcut files
   DEFAULT_RDP_WIDTH  = 1366;
   DEFAULT_RDP_HEIGHT = 768;
@@ -1580,7 +1651,12 @@ end;
 // AUDIT rationale forwarded to RegApplyDWord.
 // Returns True when the value is unlimited or needed no change, False when the
 // registry write failed. Changed reports whether a write actually happened.
-function EnsureUnlimitedMaxInstanceCount(const Key, Stage: string;
+// Section is the changes-file section to record the write under, or '' to write
+// without recording (the "Edit System-wide settings" page changes values the user
+// asked for - only the install flow records, because only what the INSTALL changed is
+// reverted by the uninstall). CommentLines is only used when Section is not ''.
+function EnsureUnlimitedMaxInstanceCount(const Section: string;
+  CommentLines: TStringList; const Key, Stage: string;
   const WriteWhenAbsent: Boolean; const Why: string;
   var Changed: Boolean): Boolean;
 var
@@ -1615,8 +1691,12 @@ begin
       ' not set; writing ' + IntToStr(RDP_MAX_CONNECTIONS_UNLIMITED) +
       ' (unlimited connections)');
 
-  Changed := RegApplyDWord(HKLM, Key, 'MaxInstanceCount',
-    RDP_MAX_CONNECTIONS_UNLIMITED, Why);
+  if Section <> '' then
+    Changed := RegApplyAndRecordDWord(Section, CommentLines, HKLM, 'HKLM', Key,
+      'MaxInstanceCount', RDP_MAX_CONNECTIONS_UNLIMITED, Why)
+  else
+    Changed := RegApplyDWord(HKLM, Key, 'MaxInstanceCount',
+      RDP_MAX_CONNECTIONS_UNLIMITED, Why);
   if Changed then
     WriteInstallerLog('Registry: MaxInstanceCount[' + Stage + '] = ' +
       IntToStr(RDP_MAX_CONNECTIONS_UNLIMITED) + ' (unlimited connections)')
@@ -4099,7 +4179,7 @@ begin
     '  $my.Open($flag)' + #13#10 +
     '  Trace ''searching for an existing certificate''' + #13#10 +
     '  foreach ($c in $my.Certificates) { if ($c.Subject -eq $SubjectName) { $certObj = $c; break } }' + #13#10 +
-    '  if ($certObj) { Trace (''reusing existing certificate '' + $certObj.Thumbprint) } else {' + #13#10 +
+    '  if ($certObj) { Trace (''reusing existing certificate '' + $certObj.Thumbprint); Emit ''CERT_STATE=reused'' } else {' + #13#10 +
     '    Trace ''creating certificate through the .NET CertificateRequest API''' + #13#10 +
     '    try {' + #13#10 +
     '      $rsa = [System.Security.Cryptography.RSA]::Create(2048)' + #13#10 +
@@ -4115,12 +4195,12 @@ begin
     '      $kf = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::MachineKeySet -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable' + #13#10 +
     '      $certObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new([byte[]]$pfx, '''', $kf)' + #13#10 +
     '      $my.Add($certObj)' + #13#10 +
-    '      Trace (''created certificate '' + $certObj.Thumbprint)' + #13#10 +
+    '      Trace (''created certificate '' + $certObj.Thumbprint); Emit ''CERT_STATE=created''' + #13#10 +
     '    } catch {' + #13#10 +
     '      Trace (''.NET certificate creation failed: '' + $_.Exception.Message)' + #13#10 +
     '      Trace ''falling back to New-SelfSignedCertificate''' + #13#10 +
     '      $certObj = New-SelfSignedCertificate -Subject $SubjectName -CertStoreLocation ''Cert:\LocalMachine\My'' -KeyUsage DigitalSignature -Type CodeSigningCert -NotAfter (Get-Date).AddYears(10)' + #13#10 +
-    '      Trace (''fallback created certificate '' + $certObj.Thumbprint)' + #13#10 +
+    '      Trace (''fallback created certificate '' + $certObj.Thumbprint); Emit ''CERT_STATE=created''' + #13#10 +
     '    }' + #13#10 +
     '  }' + #13#10 +
     '  $thumb = $certObj.Thumbprint' + #13#10 +
@@ -4136,7 +4216,8 @@ begin
     '    $pub = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certObj.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))' + #13#10 +
     '    $root.Add($pub)' + #13#10 +
     '    Trace ''certificate added to Trusted Root''' + #13#10 +
-    '  } else { Trace ''certificate already in Trusted Root'' }' + #13#10 +
+    '    Emit ''ROOT_STATE=added''' + #13#10 +
+    '  } else { Trace ''certificate already in Trusted Root''; Emit ''ROOT_STATE=present'' }' + #13#10 +
     '  Trace ''registering TrustedCertThumbprints policy''' + #13#10 +
     '  $keyPath = ''Software\Policies\Microsoft\Windows NT\Terminal Services''' + #13#10 +
     '  $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($keyPath, $true)' + #13#10 +
@@ -4176,9 +4257,11 @@ var
   ResultCode: Integer;
   OpTick: Cardinal;
   SL: TStringList;
+  CL: TStringList;
   i: Integer;
-  Found: Boolean;
+  Found, CreatedByUs, AddedToRoot: Boolean;
   TimedOut: Boolean;
+  BeforePolicy, AfterPolicy, CertState, RootState: string;
 begin
   LogEntry('EnsureRDPSigningCert');
 
@@ -4196,7 +4279,15 @@ begin
   // Record (and if necessary start) the services the certificate work depends on.
   EnsureCryptServicesReady;
 
-  Subject := 'CN=RDPWrapKit: Only trust if connecting to 127.0.0.2';
+  // What the "trusted publisher thumbprints" policy holds BEFORE the script appends
+  // our thumbprint to it, so the changes file can put the exact value back (or know
+  // that there was no value at all).
+  if RegQueryStringValue(HKLM, REG_TS_POLICIES, REG_TS_TRUSTED_CERT, BeforePolicy) then
+    LogDebug('EnsureRDPSigningCert: ' + REG_TS_TRUSTED_CERT + ' before = "' + BeforePolicy + '"')
+  else
+    BeforePolicy := CHG_ABSENT;
+
+  Subject := CERT_SIGNING_SUBJECT;
   OutPath := TempFile('signing_cert.log');
   DonePath := TempFile('signing_cert.done');
   PidPath := TempFile('signing_cert.pid');
@@ -4231,13 +4322,20 @@ begin
         LogDebug('EnsureRDPSigningCert: certificate script output (' + IntToStr(SL.Count) + ' lines):');
         for i := 0 to SL.Count - 1 do
         begin
-          Line := SL[i];
+          // StripBom: the first line of a PowerShell "Add-Content -Encoding UTF8" file
+          // carries a byte-order mark, and a marker line that happens to be first would
+          // otherwise not be recognised.
+          Line := StripBom(SL[i]);
           LogDebug('  ' + Line);
           if Pos('THUMBPRINT=', Line) = 1 then
           begin
             SigningCertThumbprint := Trim(Copy(Line, Length('THUMBPRINT=') + 1, Length(Line)));
             Found := SigningCertThumbprint <> '';
-          end;
+          end
+          else if Pos('CERT_STATE=', Line) = 1 then
+            CertState := Trim(Copy(Line, Length('CERT_STATE=') + 1, Length(Line)))
+          else if Pos('ROOT_STATE=', Line) = 1 then
+            RootState := Trim(Copy(Line, Length('ROOT_STATE=') + 1, Length(Line)));
         end;
       except
         LogWarn('EnsureRDPSigningCert: could not read ' + OutPath);
@@ -4250,6 +4348,49 @@ begin
   else
     LogError('EnsureRDPSigningCert: the certificate script produced NO output file at all - ' +
       'it either never started or was killed before its first stage marker');
+
+  // Record the change so the uninstall can take the certificate back out of BOTH
+  // stores and put the policy value back. Only what this run really did is recorded:
+  // a certificate that was already there before the install ('reused') and a
+  // thumbprint that was already trusted are NOT ours to remove. Nothing is recorded
+  // when the script failed (Found = False) - the certificate is then not in place.
+  AfterPolicy := CHG_ABSENT;
+  if RegQueryStringValue(HKLM, REG_TS_POLICIES, REG_TS_TRUSTED_CERT, AfterPolicy) then
+    LogDebug('EnsureRDPSigningCert: ' + REG_TS_TRUSTED_CERT + ' after = "' + AfterPolicy + '"')
+  else
+    AfterPolicy := CHG_ABSENT;
+
+  CreatedByUs := (CertState = 'created');
+  AddedToRoot := (RootState = 'added');
+  if Found and (CreatedByUs or AddedToRoot or (CompareText(AfterPolicy, BeforePolicy) <> 0)) then
+  begin
+    CL := TStringList.Create;
+    try
+      AddChangeComment(CL, 'What: the self-signed code-signing certificate the installer made for the');
+      AddChangeComment(CL, '      RDP shortcuts it writes (Personal store: LocalMachine\My), the same');
+      AddChangeComment(CL, '      certificate written into the trusted root store (LocalMachine\Root),');
+      AddChangeComment(CL, '      and its thumbprint added to the "Specify SHA1 thumbprints of');
+      AddChangeComment(CL, '      certificates allowed in remote desktop connections" policy.');
+      AddChangeComment(CL, 'Why:  an .rdp file the installer signs is only accepted by the RDP client');
+      AddChangeComment(CL, '      when the certificate that signed it is trusted. The subject says out');
+      AddChangeComment(CL, '      loud what the trust is for:');
+      AddChangeComment(CL, '      "' + Subject + '".');
+      AddChangeComment(CL, 'Undo: certmgr.msc -> Trusted Root Certification Authorities -> Certificates and');
+      AddChangeComment(CL, '      -> Personal -> Certificates: delete the certificate with that subject.');
+      AddChangeComment(CL, '      Then delete the thumbprint from the ' + REG_TS_TRUSTED_CERT + ' value');
+      AddChangeComment(CL, '      under HKLM\' + REG_TS_POLICIES + '.');
+      RecordCertificateChange(CERT_SECTION_SIGNING, CL, Subject, SigningCertThumbprint,
+        ChangeYesNo(CreatedByUs), ChangeYesNo(AddedToRoot), BeforePolicy, AfterPolicy);
+    finally
+      CL.Free;
+    end;
+    LogInfo('EnsureRDPSigningCert: recorded in ' + FILE_SYSTEM_CHANGES + ' (created by this ' +
+      'install=' + ChangeYesNo(CreatedByUs) + ', added to Trusted Root=' +
+      ChangeYesNo(AddedToRoot) + ')');
+  end
+  else if Found then
+    LogInfo('EnsureRDPSigningCert: the certificate and its trust were already in place before ' +
+      'this install - nothing recorded');
 
   ImportAndDeleteTempFile(DonePath, 'EnsureRDPSigningCert done marker');
 
@@ -4415,25 +4556,160 @@ end;
 // needs are applied here (and put back on uninstall).
 //
 // -----------------------------------------------------------------------------
+// REGISTRY TYPE PROBE AND TYPE-AWARE WRITES (raw advapi32, changes file only)
+// -----------------------------------------------------------------------------
+// Inno's RegQueryStringValue reads REG_SZ and REG_EXPAND_SZ into the same string and
+// cannot say which it read, and RegWriteStringValue always writes REG_SZ. Windows
+// itself stores the TermService ServiceDll as REG_EXPAND_SZ holding
+// '%SystemRoot%\System32\termsrv.dll', so a revert that wrote it back as REG_SZ
+// would quietly change the type of a value it was meant to leave exactly as it was.
+// These are the only raw registry calls in this script and they exist for that.
+function RegOpenKeyExW(hKey: Cardinal; lpSubKey: String; ulOptions, samDesired: Cardinal;
+  var phkResult: Cardinal): Integer;
+  external 'RegOpenKeyExW@advapi32.dll stdcall';
+
+function RegQueryValueExW(hKey: Cardinal; lpValueName: String; lpReserved: Cardinal;
+  var lpType: Cardinal; lpData: Cardinal; var lpcbData: Cardinal): Integer;
+  external 'RegQueryValueExW@advapi32.dll stdcall';
+
+function RegSetValueExW(hKey: Cardinal; lpValueName: String; Reserved, dwType: Cardinal;
+  lpData: String; cbData: Cardinal): Integer;
+  external 'RegSetValueExW@advapi32.dll stdcall';
+
+function RegCloseKeyW(hKey: Cardinal): Integer;
+  external 'RegCloseKey@advapi32.dll stdcall';
+
+// The Win32 HKEY for an Inno Reg* root, or 0 when the root is not one we know.
+function RawHKeyFor(const Root: Integer): Cardinal;
+begin
+  if Root = HKLM then Result := HKLM_HKEY
+  else if Root = HKCU then Result := HKCU_HKEY
+  else if Root = HKCR then Result := HKCR_HKEY
+  else if Root = HKU then Result := HKU_HKEY
+  else Result := 0;
+end;
+
+// The registry TYPE of a value as the changes file spells it ('REG_SZ',
+// 'REG_EXPAND_SZ', 'REG_DWORD'), or '' when the value or its key is not there.
+// Only the type is asked for - the data is still read with Inno's own helpers.
+function RegQueryValueTypeName(const Root: Integer; const Key, ValueName: string): string;
+var
+  HKey, ValueType, Size: Cardinal;
+  RC: Integer;
+begin
+  Result := '';
+  HKey := 0;
+  if RawHKeyFor(Root) = 0 then
+    exit;
+  if RegOpenKeyExW(RawHKeyFor(Root), Key, 0, KEY_READ_ACCESS, HKey) <> 0 then
+    exit;
+  try
+    ValueType := 0;
+    Size := 0;
+    // Asking with a NULL buffer and a zero size returns the TYPE without reading the
+    // data: the call answers ERROR_SUCCESS or ERROR_MORE_DATA and fills lpType
+    // either way, which is all this needs.
+    RC := RegQueryValueExW(HKey, ValueName, 0, ValueType, 0, Size);
+    if (RC = 0) or (RC = 234) then      // ERROR_SUCCESS / ERROR_MORE_DATA
+    begin
+      if ValueType = REG_VALUE_TYPE_DWORD then Result := CHG_TYPE_DWORD
+      else if ValueType = REG_VALUE_TYPE_EXPAND_SZ then Result := CHG_TYPE_EXPAND_SZ
+      else if ValueType = REG_VALUE_TYPE_SZ then Result := CHG_TYPE_SZ
+      else
+        // A type this file does not carry (REG_MULTI_SZ, REG_BINARY, ...). The caller
+        // then assumes REG_SZ, so say so out loud instead of degrading silently.
+        LogWarn('RegQueryValueTypeName: ' + Key + '\' + ValueName + ' is type ' +
+          IntToStr(ValueType) + ', which the changes file does not record - the value ' +
+          'will be restored as REG_SZ');
+    end
+    else
+      LogWarn('RegQueryValueTypeName: RegQueryValueEx failed for ' + Key + '\' + ValueName +
+        ' (error ' + IntToStr(RC) + ') - the original type cannot be recorded');
+  finally
+    RegCloseKeyW(HKey);
+  end;
+end;
+
+// Writes a string value back with the TYPE the changes file recorded, so a
+// REG_EXPAND_SZ original ('%SystemRoot%\System32\termsrv.dll') comes back as
+// REG_EXPAND_SZ. Anything that is not REG_EXPAND_SZ goes through Inno's own
+// RegWriteStringValue. A missing key is created first, so the text is never lost
+// just because the type could not be set afterwards.
+function RegWriteStringAsType(const Root: Integer; const Key, ValueName, Value,
+  ValueType: string): Boolean;
+var
+  HKey: Cardinal;
+begin
+  Result := False;
+  if CompareText(ValueType, CHG_TYPE_EXPAND_SZ) <> 0 then
+  begin
+    Result := RegWriteStringValue(Root, Key, ValueName, Value);
+    exit;
+  end;
+  HKey := 0;
+  if (RawHKeyFor(Root) = 0) or
+     (RegOpenKeyExW(RawHKeyFor(Root), Key, 0, KEY_WRITE_ACCESS, HKey) <> 0) then
+  begin
+    // The key is gone: let Inno create it from the text, then try once more for the
+    // type. Never leave the value missing just to be right about its type.
+    if not RegWriteStringValue(Root, Key, ValueName, Value) then
+      exit;
+    if RegOpenKeyExW(RawHKeyFor(Root), Key, 0, KEY_WRITE_ACCESS, HKey) <> 0 then
+    begin
+      LogWarn('RegWriteStringAsType: ' + Key + '\' + ValueName +
+        ' was created as REG_SZ - the recorded type ' + ValueType + ' could not be set');
+      Result := True;
+      exit;
+    end;
+  end;
+  try
+    Result := RegSetValueExW(HKey, ValueName, 0, REG_VALUE_TYPE_EXPAND_SZ, Value,
+      (Length(Value) + 1) * 2) = 0;
+  finally
+    RegCloseKeyW(HKey);
+  end;
+end;
+
+// -----------------------------------------------------------------------------
 // THE CHANGES FILE ({app}\system-changes.ini)
 // -----------------------------------------------------------------------------
 // Every change the installer makes is written to a plain-text INI: one [Section]
 // per changed item, a ';' comment block that says what the item is and why it was
 // changed, and BOTH values -
 //   Original...  what the machine had BEFORE the installer ran (<absent> = nothing)
-//   New...       what the installer wrote instead
+//   New...       what the installer wrote instead (<absent> = the installer removed
+//                the value, so the restore puts Original back and nothing else)
 // so a person can read the file and put the machine back by hand, and the
 // uninstaller restores from it instead of re-deriving fixed "stock" values.
 // Nothing is parked in the registry: apart from the hooks themselves, the machine's
 // registry stays exactly as Windows and TermWrap left it.
 //
+// Section families (the restore picks the handler from this prefix, and only this):
+//   Registry.<what>     a registry value. Fields: Root, Key, Value, Type, Original,
+//                       New. Type is REG_SZ / REG_EXPAND_SZ / REG_DWORD, so a value
+//                       Windows stored as REG_EXPAND_SZ comes back as REG_EXPAND_SZ.
+//   File.<what>         a file copied into (or replaced in) a system folder. Fields:
+//                       Path, Original (present|<absent>), OriginalBackup (a copy of
+//                       the bytes in {app}\backup), New, NewSize.
+//   Certificate.<what>  a certificate the installer created and/or trusted. Fields:
+//                       Subject, Thumbprint, CreatedByInstaller, AddedToTrustedRoot,
+//                       TrustedCertThumbprintsBefore, TrustedCertThumbprintsAfter.
+// A prefix that is not one of these is left alone (and reported), so an older
+// build's file can never be misread.
+//
+// Deliberately NOT recorded here: RDP shortcuts (the .rdp files, which the user
+// asked for and may keep), user accounts (handled by the Remove Users option), the
+// files staged in {app} (the uninstaller removes the folder) and the disabled "RDP
+// Wrapper Autoupdate" scheduled task (which must stay disabled).
+//
 // Rules the writer keeps:
-//   * a section is only written AFTER the change was really made;
+//   * a section is only written AFTER the change was really made, and only when the
+//     value actually differed from what was there (RegApplyAndRecord*);
 //   * the Original is never rewritten - when a section is already in the file its
 //     recorded Original wins over the value this run just read, so running the
 //     installer again can never turn "what was here before" into "what we wrote";
-//   * sections are named Registry.<what> / File.<what>, and the restore walks every
-//     such section, so a new kind of change needs no change to the restore.
+//   * sections are named after the family above and the restore walks every
+//     section, so a new kind of change needs no change to the restore.
 
 function ChangesFilePath: string;
 begin
@@ -4450,6 +4726,19 @@ end;
 procedure AddChangeComment(SL: TStringList; const Text: string);
 begin
   SL.Add('; ' + Text);
+end;
+
+// Drops a leading byte-order mark. A generated PowerShell script writes its output
+// with "Add-Content -Encoding UTF8", which puts a BOM at the start of the file; a
+// machine-readable marker line that happens to be that first line would otherwise miss
+// its prefix match ("ROOT=..." read as "\xFEFFRO...") and the caller would report the
+// certificate as still in the store although it was removed.
+function StripBom(const S: string): string;
+begin
+  if (Length(S) > 0) and (S[1] = #$FEFF) then
+    Result := Copy(S, 2, Length(S))
+  else
+    Result := S;
 end;
 
 // Loads the changes file into SL. False when there is none (or it cannot be read),
@@ -4485,20 +4774,48 @@ end;
 procedure ChangesFileAddHeader(SL: TStringList);
 begin
   SL.Add('; ============================================================================');
-  SL.Add('; RDPWrapKit - the changes this installer made to Windows');
+  SL.Add('; RDPWrapKit - every change this installer made to Windows');
   SL.Add('; ============================================================================');
-  SL.Add('; Every section below is ONE thing on this machine that the installer changed,');
-  SL.Add('; and a section is only written after the change was really made.');
+  SL.Add('; Each [Section] below is ONE thing the installer changed on this machine. A');
+  SL.Add('; section is only ever written AFTER the change was really made, and only when');
+  SL.Add('; the machine really held something else before.');
   SL.Add(';');
-  SL.Add(';   Original = what the machine had BEFORE the installer ran');
-  SL.Add(';   New      = what the installer wrote instead');
-  SL.Add(';   ' + CHG_ABSENT + ' = there was nothing there at all');
+  SL.Add('; How to read a section:');
+  SL.Add(';   the "What:" lines say what the item is,');
+  SL.Add(';   the "Why:"  lines say why the installer changed it,');
+  SL.Add(';   the "Undo:" lines say how to put it back BY HAND,');
+  SL.Add(';   Original = what the machine had BEFORE the installer ran,');
+  SL.Add(';   New      = what the installer wrote instead,');
+  SL.Add(';   ' + CHG_ABSENT + ' = there was nothing there at all (and, as a New value,');
+  SL.Add(';              that the installer removed the value).');
   SL.Add(';');
-  SL.Add('; To undo one change by hand: put the Original value back, then make it take');
-  SL.Add('; effect the way the "Why" line above the section says. To undo everything at');
-  SL.Add('; once: run RDPWrapKit-Setup.exe and choose Uninstall - it restores from this');
-  SL.Add('; file. An Original is never rewritten, so running the installer again cannot');
-  SL.Add('; turn "what was there before" into "what we wrote".');
+  SL.Add('; Section names say which kind of thing was changed:');
+  SL.Add(';   [Registry.<what>]     a registry value - Root, Key, Value, Type, Original, New.');
+  SL.Add(';                         Type is REG_SZ, REG_EXPAND_SZ or REG_DWORD, so the value');
+  SL.Add(';                         is put back with the type it had, not just the text.');
+  SL.Add(';   [File.<what>]         a file copied into a system folder - Path, Original');
+  SL.Add(';                         (present/' + CHG_ABSENT + '), OriginalBackup (the saved bytes in');
+  SL.Add(';                         the ' + CHANGES_BACKUP_DIR + ' folder next to this file), New, NewSize.');
+  SL.Add(';   [Certificate.<what>]  a certificate the installer created and trusted -');
+  SL.Add(';                         Subject, Thumbprint, CreatedByInstaller,');
+  SL.Add(';                         AddedToTrustedRoot, TrustedCertThumbprintsBefore/After.');
+  SL.Add(';');
+  SL.Add('; To undo ONE change by hand: put the Original back and follow the "Undo:" line.');
+  SL.Add('; To undo EVERYTHING at once: run RDPWrapKit-Setup.exe, choose Uninstall, and it');
+  SL.Add('; restores from this file. An Original is never rewritten, so running the');
+  SL.Add('; installer again can never turn "what was there before" into "what we wrote".');
+  SL.Add(';');
+  SL.Add('; Deliberately NOT listed here, because the installer does not undo them:');
+  SL.Add(';   * the RDP shortcuts (.rdp files and desktop shortcuts) - they are yours;');
+  SL.Add(';   * any user account - see the "Remove Users" option in the installer;');
+  SL.Add(';   * the files in the install folder - the uninstaller removes the folder;');
+  SL.Add(';   * the "RDP Wrapper Autoupdate" scheduled task - it is disabled on purpose and');
+  SL.Add(';     stays disabled, because it would re-apply RDP Wrapper over TermWrap.');
+  SL.Add(';');
+  SL.Add('; If the uninstall could not put something back (for example a value somebody');
+  SL.Add('; changed by hand since the install), this file is kept and a copy is left in');
+  SL.Add('; ' + ExpandConstant('{commonappdata}\') + '\' + CHANGES_KEEP_BASE + '\<date-time>\ so it survives');
+  SL.Add('; the install folder being removed.');
   SL.Add('');
   SL.Add('[Info]');
   SL.Add('Installer=RDPWrapKit {#APP_VERSION_STRING}');
@@ -4688,6 +5005,186 @@ begin
   end;
 end;
 
+// ---------------------------------------------------------------------------
+// WRITE AND RECORD IN ONE STEP
+// ---------------------------------------------------------------------------
+// The install flow must never be able to write a value without recording it, and
+// must never record a value it did not really change. These helpers do both: read
+// what the machine has now (data AND type), apply the write through the RegApply*
+// wrappers everything else already uses, and only write a section when the value
+// really differed. Returns the RegApply* result (True = the value is now what was
+// asked for, whether or not a write was needed).
+
+// Records a value the installer DELETED (New=<absent>) so the restore puts the
+// Original back. Nothing in the current install flow deletes a value - this exists
+// so the file format stays complete and a future delete is not the thing that has
+// to invent it.
+function RegDeleteAndRecordDWord(const Section: string; CommentLines: TStringList;
+  const Root: Integer; const RootName, Key, ValueName, Why: string): Boolean;
+var
+  Original: string;
+  Old: Cardinal;
+  ValueType: string;
+begin
+  Result := False;
+  Original := CHG_ABSENT;
+  if not RegQueryDWordValue(Root, Key, ValueName, Old) then
+  begin
+    LogDebug('RegDeleteAndRecordDWord: ' + Key + '\' + ValueName +
+      ' is not there - nothing to delete, nothing recorded');
+    Result := True;
+    exit;
+  end;
+  Original := IntToStr(Old);
+  ValueType := RegQueryValueTypeName(Root, Key, ValueName);
+  if ValueType = '' then ValueType := CHG_TYPE_DWORD;
+  Result := RegDeleteValue(Root, Key, ValueName);
+  if not Result then
+  begin
+    LogWarn('RegDeleteAndRecordDWord: could not delete ' + Key + '\' + ValueName);
+    LogAudit('registry-change', 'delete-dword', Key + '\' + ValueName, 'delete-failed', Why);
+    exit;
+  end;
+  LogAudit('registry-change', 'delete-dword', Key + '\' + ValueName, 'deleted', Why);
+  RecordRegistryChange(Section, CommentLines, RootName, Key, ValueName, ValueType,
+    Original, CHG_ABSENT);
+end;
+
+function RegApplyAndRecordDWord(const Section: string; CommentLines: TStringList;
+  const Root: Integer; const RootName, Key, ValueName: string;
+  const NewValue: Cardinal; const Why: string): Boolean;
+var
+  Original, ValueType: string;
+  Old: Cardinal;
+begin
+  Original := CHG_ABSENT;
+  if RegQueryDWordValue(Root, Key, ValueName, Old) then
+    Original := IntToStr(Old);
+  ValueType := RegQueryValueTypeName(Root, Key, ValueName);
+  if ValueType = '' then ValueType := CHG_TYPE_DWORD;
+
+  Result := RegApplyDWord(Root, Key, ValueName, NewValue, Why);
+  if not Result then
+    exit;                                  // the write failed: nothing was changed
+  if Original = IntToStr(NewValue) then
+  begin
+    LogDebug('RegApplyAndRecordDWord: ' + Key + '\' + ValueName +
+      ' already holds ' + Original + ' - nothing recorded');
+    exit;
+  end;
+  RecordRegistryChange(Section, CommentLines, RootName, Key, ValueName, ValueType,
+    Original, IntToStr(NewValue));
+end;
+
+function RegApplyAndRecordString(const Section: string; CommentLines: TStringList;
+  const Root: Integer; const RootName, Key, ValueName, NewValue, Why: string): Boolean;
+var
+  Original, ValueType, Old: string;
+begin
+  Original := CHG_ABSENT;
+  if RegQueryStringValue(Root, Key, ValueName, Old) then
+    Original := Old;
+  ValueType := RegQueryValueTypeName(Root, Key, ValueName);
+  if ValueType = '' then ValueType := CHG_TYPE_SZ;
+
+  Result := RegApplyString(Root, Key, ValueName, NewValue, Why);
+  if not Result then
+    exit;
+  if (Original <> CHG_ABSENT) and (CompareText(Trim(Original), Trim(NewValue)) = 0) then
+  begin
+    LogDebug('RegApplyAndRecordString: ' + Key + '\' + ValueName +
+      ' already holds that value - nothing recorded');
+    exit;
+  end;
+  RecordRegistryChange(Section, CommentLines, RootName, Key, ValueName, ValueType,
+    Original, NewValue);
+end;
+
+// Yes/no as the changes file spells it (the certificate section is the one place a
+// boolean is written down instead of the value that was written).
+function ChangeYesNo(const Value: Boolean): string;
+begin
+  if Value then Result := CHG_YES else Result := CHG_NO;
+end;
+
+// Same idea for a service account: SvcEnsureServiceAccount changes it through the
+// Service Control Manager (in-process, no sc.exe), and what the SCM stores is the
+// service's own ObjectName value - so the change is recorded as a registry value
+// (what it really was -> what the SCM was told to set), and the restore can put both
+// the registry value and the SCM's copy back. Returns the SvcEnsureServiceAccount
+// result; nothing is recorded when the account already was the requested one.
+function SvcEnsureServiceAccountRecorded(const Section: string; CommentLines: TStringList;
+  const ServiceName, AccountName, Why: string): Boolean;
+var
+  Original: string;
+begin
+  Original := CHG_ABSENT;
+  if RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\' + ServiceName,
+    'ObjectName', Original) then
+    LogDebug('SvcEnsureServiceAccountRecorded: ' + ServiceName + ' ObjectName was "' +
+      Original + '"')
+  else
+    Original := CHG_ABSENT;
+
+  Result := SvcEnsureServiceAccount(ServiceName, AccountName);
+  if not Result then
+  begin
+    LogWarn('SvcEnsureServiceAccountRecorded: could not set the ' + ServiceName +
+      ' account - nothing recorded');
+    exit;
+  end;
+  if CompareText(Trim(Original), Trim(AccountName)) = 0 then
+  begin
+    LogDebug('SvcEnsureServiceAccountRecorded: ' + ServiceName + ' already ran as ' +
+      AccountName + ' - nothing recorded');
+    exit;
+  end;
+  RecordRegistryChange(Section, CommentLines, 'HKLM',
+    'SYSTEM\CurrentControlSet\Services\' + ServiceName, 'ObjectName', CHG_TYPE_SZ,
+    Original, AccountName);
+end;
+
+// Records the certificate change (see the [Certificate.*] family in the header block
+// above). When the file already describes it, the FIRST run's answer wins: a second
+// install finds the certificate 'reused' and 'present' in the root store, and writing
+// that down would record a state in which there would be "nothing to undo" - the
+// opposite of what the uninstall needs.
+procedure RecordCertificateChange(const Section: string; CommentLines: TStringList;
+  const Subject, Thumbprint, CreatedByInstaller, AddedToTrustedRoot,
+  TrustedBefore, TrustedAfter: string);
+var
+  Fields: TStringList;
+  KeptCreated, KeptAdded, KeptBefore: string;
+begin
+  Fields := TStringList.Create;
+  try
+    if ChangesFileHasSection(Section) then
+    begin
+      KeptCreated := ChangesFileRead(Section, CHG_CREATED_BY_INSTALLER);
+      KeptAdded := ChangesFileRead(Section, CHG_ADDED_TO_TRUSTED_ROOT);
+      KeptBefore := ChangesFileRead(Section, CHG_TRUSTED_BEFORE);
+      LogInfo('ChangesFile: ' + Section + ' keeps the certificate state an earlier run ' +
+        'recorded (created=' + KeptCreated + ', added to Trusted Root=' + KeptAdded + ')');
+    end
+    else
+    begin
+      KeptCreated := CreatedByInstaller;
+      KeptAdded := AddedToTrustedRoot;
+      KeptBefore := TrustedBefore;
+    end;
+    Fields.Add(CHG_SUBJECT + '=' + Subject);
+    Fields.Add(CHG_THUMBPRINT + '=' + Thumbprint);
+    Fields.Add(CHG_CREATED_BY_INSTALLER + '=' + KeptCreated);
+    Fields.Add(CHG_ADDED_TO_TRUSTED_ROOT + '=' + KeptAdded);
+    Fields.Add(CHG_TRUSTED_BEFORE + '=' + KeptBefore);
+    Fields.Add(CHG_TRUSTED_AFTER + '=' + TrustedAfter);
+    ChangesFileWriteSection(Section, CommentLines, Fields);
+    LogAudit('changes-file', 'record-certificate', Thumbprint, 'recorded', 'restore-record');
+  finally
+    Fields.Free;
+  end;
+end;
+
 // Records one file change. OriginalPresent says whether the file was already on the
 // machine; when it was, BackupPath names the copy of its bytes that the restore puts
 // back, and NewSize is the size of the copy the installer leaves in place (the
@@ -4783,6 +5280,20 @@ begin
   else Result := HKLM;
 end;
 
+// The first component of a registry path ('S-1-5-21-...' from
+// 'S-1-5-21-...\Software\...'), which is the key that has to be there for a per-user
+// value under HKU to be reachable at all.
+function FirstPathComponent(const Path: string): string;
+var
+  p: Integer;
+begin
+  p := Pos('\', Path);
+  if p > 0 then
+    Result := Copy(Path, 1, p - 1)
+  else
+    Result := Path;
+end;
+
 // Puts one recorded registry value back. It is only touched while the machine still
 // holds exactly the New value from the file: if something else changed it since the
 // install, that is somebody's decision and this leaves it alone (and reports the
@@ -4790,6 +5301,7 @@ end;
 function RestoreRegistryFromChanges(const Section: string): Boolean;
 var
   RootName, Key, ValueName, ValueType, Original, NewValue, CurrentStr: string;
+  SvcName: string;
   Root: Integer;
   CurrentDword: Cardinal;
   StillOurs: Boolean;
@@ -4808,7 +5320,25 @@ begin
   end;
   Root := ChangesRootKey(RootName);
 
-  if CompareText(ValueType, 'REG_DWORD') = 0 then
+  // A per-user value under HKU can only be checked while that user's hive is loaded.
+  // When it is not, the value is neither visible nor restorable now - and it WOULD
+  // come back the moment that user logs on, so this must not be counted as restored.
+  if (CompareText(RootName, 'HKU') = 0) and (not RegKeyExists(HKU, FirstPathComponent(Key))) then
+  begin
+    LogWarn('Restore [' + Section + ']: the hive of that user is not loaded, so ' + Key +
+      '\' + ValueName + ' cannot be checked or put back now - it is left as it is and the ' +
+      'change is reported as NOT restored');
+    LogAudit('registry-change', 'restore', Key + '\' + ValueName, 'skipped-hive-not-loaded',
+      'restore-record');
+    exit;
+  end;
+
+  if NewValue = CHG_ABSENT then
+    // The installer REMOVED this value, so the machine still shows the install's
+    // work exactly while the value is still gone.
+    StillOurs := (not RegQueryStringValue(Root, Key, ValueName, CurrentStr)) and
+      (not RegQueryDWordValue(Root, Key, ValueName, CurrentDword))
+  else if CompareText(ValueType, CHG_TYPE_DWORD) = 0 then
     StillOurs := RegQueryDWordValue(Root, Key, ValueName, CurrentDword) and
       (IntToStr(CurrentDword) = NewValue)
   else
@@ -4836,15 +5366,41 @@ begin
     exit;
   end;
 
-  if CompareText(ValueType, 'REG_DWORD') = 0 then
+  if CompareText(ValueType, CHG_TYPE_DWORD) = 0 then
     Result := RegApplyDWord(Root, Key, ValueName, StrToIntDef(Original, 0), 'restore-record')
   else
-    Result := RegApplyString(Root, Key, ValueName, Original, 'restore-record');
+  begin
+    // Written back with the TYPE the file recorded, so a REG_EXPAND_SZ original
+    // ('%SystemRoot%\System32\termsrv.dll') is not silently turned into REG_SZ.
+    Result := RegWriteStringAsType(Root, Key, ValueName, Original, ValueType);
+    if Result then
+      LogAudit('registry-change', 'set-string', Key + '\' + ValueName, 'restored',
+        'restore-record');
+  end;
   if Result then
     LogInfo('Restore [' + Section + ']: ' + Key + '\' + ValueName + ' = ' + Original +
-      ' (as it was before the install)')
+      ' (' + ValueType + ', as it was before the install)')
   else
     LogWarn('Restore [' + Section + ']: could not restore ' + Key + '\' + ValueName);
+
+  // A service account is cached by the Service Control Manager, so putting the
+  // ObjectName value back is not enough on its own: the SCM has to be told as well, or
+  // the service keeps running as the account the installer set until the next reboot.
+  if Result and (CompareText(ValueName, 'ObjectName') = 0) and
+     (Pos('SYSTEM\CurrentControlSet\Services\', Key) = 1) then
+  begin
+    SvcName := Copy(Key, Length('SYSTEM\CurrentControlSet\Services\') + 1, Length(Key));
+    if Pos('\', SvcName) = 0 then
+    begin
+      if SvcEnsureServiceAccount(SvcName, Original) then
+        LogInfo('Restore [' + Section + ']: told the Service Control Manager that ' +
+          SvcName + ' runs as ' + Original)
+      else
+        LogWarn('Restore [' + Section + ']: the ObjectName value is back but the Service ' +
+          'Control Manager was not told - ' + SvcName + ' keeps the account the installer ' +
+          'set until the next reboot');
+    end;
+  end;
 end;
 
 // Puts one recorded file back: the saved bytes when the machine had a file of that
@@ -4916,10 +5472,318 @@ begin
     LogWarn('Restore [' + Section + ']: could not remove ' + DestPath + ' (still in use?)');
 end;
 
-// Undoes everything the changes file describes. Every [Registry.*] and [File.*]
-// section is walked, so a kind of change a later build records is restored without
-// touching this code. True only when nothing was left undone - an item somebody else
-// has changed since the install counts as left undone, so the file is kept and the
+// ---------------------------------------------------------------------------
+// CERTIFICATE RESTORE
+// ---------------------------------------------------------------------------
+// The certificate work is the one change in the file that is neither a registry value
+// nor a file: a self-signed code-signing certificate the installer created in
+// LocalMachine\My, the same certificate put into LocalMachine\Root (so the .rdp files
+// it signs are accepted), and its thumbprint appended to the Terminal Services
+// TrustedCertThumbprints policy value. Undoing it means:
+//   * take the certificate out of LocalMachine\Root - only when the installer was the
+//     one that put it there (AddedToTrustedRoot=yes);
+//   * take it out of LocalMachine\My (which also drops its private key) - only when
+//     the installer was the one that created it (CreatedByInstaller=yes);
+//   * put TrustedCertThumbprints back the way it was, which for a value that did not
+//     exist before the install means removing the value again.
+//
+// There is no certificate-store API in Pascal Script, so the two store deletes are
+// done by a small generated PowerShell script - the same approach the create side
+// uses. The registry value is handled here, so it is logged and audited like every
+// other registry change.
+
+// The script that takes the recorded certificate out of the two stores. It reports one
+// machine-readable line per store (ROOT=removed|absent|failed|skipped and MY=...), so
+// the caller can tell "removed", "was already gone" and "could not be removed" apart.
+function BuildRemoveSigningCertScript: string;
+begin
+  Result :=
+    'param([string]$OutPath, [string]$DonePath, [string]$PidPath, [string]$Thumbprint, [string]$RemoveRoot, [string]$RemoveMy)' + #13#10 +
+    'Set-Content -LiteralPath $PidPath -Value $PID -Encoding ASCII -Force' + #13#10 +
+    '$ErrorActionPreference = ''Stop''' + #13#10 +
+    '$rc = 0' + #13#10 +
+    'function Emit([string]$m) { try { Add-Content -LiteralPath $OutPath -Value $m -Encoding UTF8 } catch { } }' + #13#10 +
+    'function RemoveFromStore([string]$StoreName, [string]$Thumb, [string]$Tag) {' + #13#10 +
+    '  $store = $null' + #13#10 +
+    '  try {' + #13#10 +
+    '    $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($StoreName, ''LocalMachine'')' + #13#10 +
+    '    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)' + #13#10 +
+    '    $found = $null' + #13#10 +
+    '    foreach ($c in $store.Certificates) { if ($c.Thumbprint -eq $Thumb) { $found = $c; break } }' + #13#10 +
+    '    if (-not $found) { Emit ($Tag + ''=absent''); return }' + #13#10 +
+    '    $store.Remove($found)' + #13#10 +
+    '    Emit ($Tag + ''=removed'')' + #13#10 +
+    '  } catch {' + #13#10 +
+    '    Emit ($Tag + ''=failed'')' + #13#10 +
+    '    Emit ($Tag + ''_ERROR='' + $_.Exception.Message)' + #13#10 +
+    '    $script:rc = 1' + #13#10 +
+    '  } finally {' + #13#10 +
+    '    try { if ($store) { $store.Close() } } catch { }' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
+    'try {' + #13#10 +
+    '  if ($RemoveRoot -eq ''yes'') { RemoveFromStore ''Root'' $Thumbprint ''ROOT'' } else { Emit ''ROOT=skipped'' }' + #13#10 +
+    '  if ($RemoveMy -eq ''yes'') { RemoveFromStore ''My'' $Thumbprint ''MY'' } else { Emit ''MY=skipped'' }' + #13#10 +
+    '} catch {' + #13#10 +
+    '  Emit (''ERROR: '' + $_.Exception.Message)' + #13#10 +
+    '  $script:rc = 1' + #13#10 +
+    '} finally {' + #13#10 +
+    '  try { Set-Content -LiteralPath $DonePath -Value $script:rc -Encoding ASCII -Force } catch { }' + #13#10 +
+    '}';
+end;
+
+// One entry out of a comma separated list, the rest kept in order. Used when the
+// policy value was edited by somebody else since the install: only this installer's
+// own thumbprint comes out of it, instead of overwriting their edit.
+function RemoveCsvEntry(const List, Entry: string): string;
+var
+  Rest, Part: string;
+  p: Integer;
+begin
+  Result := '';
+  Rest := List;
+  while Rest <> '' do
+  begin
+    p := Pos(',', Rest);
+    if p > 0 then
+    begin
+      Part := Trim(Copy(Rest, 1, p - 1));
+      Rest := Copy(Rest, p + 1, Length(Rest));
+    end
+    else
+    begin
+      Part := Trim(Rest);
+      Rest := '';
+    end;
+    if (Part <> '') and (CompareText(Part, Entry) <> 0) then
+    begin
+      if Result <> '' then
+        Result := Result + ',';
+      Result := Result + Part;
+    end;
+  end;
+end;
+
+// Puts the TrustedCertThumbprints policy value back. Three cases, in this order:
+// unchanged since the install (write the recorded original back, or delete the value
+// when there was none), edited by somebody else (take only our thumbprint out), or
+// already gone (nothing to do unless the original was a real value).
+function RestoreTrustedCertThumbprints(const Thumbprint, Before, After: string): Boolean;
+var
+  Current, Remaining: string;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKLM, REG_TS_POLICIES, REG_TS_TRUSTED_CERT, Current) then
+  begin
+    if Before = CHG_ABSENT then
+    begin
+      LogInfo('Restore certificate: ' + REG_TS_TRUSTED_CERT + ' is not there - nothing to undo');
+      Result := True;
+    end
+    else
+    begin
+      LogWarn('Restore certificate: ' + REG_TS_TRUSTED_CERT + ' is missing but the machine ' +
+        'held "' + Before + '" before the install - putting that back');
+      Result := RegApplyString(HKLM, REG_TS_POLICIES, REG_TS_TRUSTED_CERT, Before, 'restore-record');
+    end;
+    exit;
+  end;
+
+  if (After <> '') and (CompareText(Trim(Current), Trim(After)) = 0) then
+  begin
+    // Untouched since the install: put the recorded original straight back.
+    if Before = CHG_ABSENT then
+    begin
+      Result := RegDeleteValue(HKLM, REG_TS_POLICIES, REG_TS_TRUSTED_CERT);
+      if Result then
+        LogInfo('Restore certificate: removed ' + REG_TS_TRUSTED_CERT +
+          ' (it did not exist before the install)')
+      else
+        LogWarn('Restore certificate: could not remove ' + REG_TS_TRUSTED_CERT);
+    end
+    else
+    begin
+      Result := RegApplyString(HKLM, REG_TS_POLICIES, REG_TS_TRUSTED_CERT, Before,
+        'restore-record');
+      if Result then
+        LogInfo('Restore certificate: ' + REG_TS_TRUSTED_CERT + ' = "' + Before +
+          '" (as it was before the install)')
+      else
+        LogWarn('Restore certificate: could not restore ' + REG_TS_TRUSTED_CERT);
+    end;
+    LogAudit('registry-change', 'restore', REG_TS_POLICIES + '\' + REG_TS_TRUSTED_CERT,
+      BoolToStr(Result), 'restore-record');
+    exit;
+  end;
+
+  // Somebody edited the list since the install. Take our own thumbprint out and leave
+  // the rest of their edit alone.
+  Remaining := RemoveCsvEntry(Current, Thumbprint);
+  if Remaining = '' then
+  begin
+    if Before = CHG_ABSENT then
+      Result := RegDeleteValue(HKLM, REG_TS_POLICIES, REG_TS_TRUSTED_CERT)
+    else
+      Result := RegApplyString(HKLM, REG_TS_POLICIES, REG_TS_TRUSTED_CERT, Before,
+        'restore-record');
+    if Result then
+      LogInfo('Restore certificate: ' + REG_TS_TRUSTED_CERT + ' was edited since the ' +
+        'install - our thumbprint was the only entry left, so the value is now ' + Before)
+    else
+      LogWarn('Restore certificate: could not put ' + REG_TS_TRUSTED_CERT + ' back');
+  end
+  else
+  begin
+    Result := RegApplyString(HKLM, REG_TS_POLICIES, REG_TS_TRUSTED_CERT, Remaining,
+      'restore-record');
+    if Result then
+      LogInfo('Restore certificate: ' + REG_TS_TRUSTED_CERT + ' had been edited since the ' +
+        'install - only this installer''s thumbprint was removed, the rest is kept (' +
+        Remaining + ')')
+    else
+      LogWarn('Restore certificate: could not update ' + REG_TS_TRUSTED_CERT);
+  end;
+  LogAudit('registry-change', 'restore', REG_TS_POLICIES + '\' + REG_TS_TRUSTED_CERT,
+    BoolToStr(Result), 'restore-record');
+end;
+
+// Puts one recorded certificate change back. False (so the item counts as NOT restored
+// and the changes file is kept) when the policy value could not be put back or the
+// certificate is still sitting in a store the installer put it in.
+function RestoreCertificateFromChanges(const Section: string): Boolean;
+var
+  Subject, Thumbprint, CreatedByInstaller, AddedToRoot, Before, After: string;
+  RemoveRoot, RemoveMy, RegOK, RootOK, MyOK, TimedOut: Boolean;
+  ScriptPath, OutPath, DonePath, PidPath, PSParams, Line, RootState, MyState: string;
+  ResultCode: Integer;
+  SL: TStringList;
+  i: Integer;
+begin
+  Result := False;
+  Thumbprint := ChangesFileRead(Section, CHG_THUMBPRINT);
+  Subject := ChangesFileRead(Section, CHG_SUBJECT);
+  CreatedByInstaller := ChangesFileRead(Section, CHG_CREATED_BY_INSTALLER);
+  AddedToRoot := ChangesFileRead(Section, CHG_ADDED_TO_TRUSTED_ROOT);
+  Before := ChangesFileRead(Section, CHG_TRUSTED_BEFORE);
+  After := ChangesFileRead(Section, CHG_TRUSTED_AFTER);
+  if Thumbprint = '' then
+  begin
+    LogWarn('Restore [' + Section + ']: the section has no Thumbprint - skipped');
+    exit;
+  end;
+
+  // 1. The policy value that names the trusted publisher thumbprints.
+  RegOK := RestoreTrustedCertThumbprints(Thumbprint, Before, After);
+
+  // 2. The two certificate stores.
+  RemoveRoot := CompareText(AddedToRoot, CHG_YES) = 0;
+  RemoveMy := CompareText(CreatedByInstaller, CHG_YES) = 0;
+  if not (RemoveRoot or RemoveMy) then
+  begin
+    LogInfo('Restore [' + Section + ']: the certificate ' + Copy(Thumbprint, 1, 8) +
+      '... was already on the machine and already trusted before the install - the stores ' +
+      'are left exactly as they are');
+    Result := RegOK;
+    exit;
+  end;
+
+  OutPath := TempFile('remove_cert.log');
+  DonePath := TempFile('remove_cert.done');
+  PidPath := TempFile('remove_cert.pid');
+  ScriptPath := TempFile('remove_signing_cert.ps1');
+  ImportAndDeleteTempFile(OutPath, 'RestoreCertificate stale output');
+  ImportAndDeleteTempFile(DonePath, 'RestoreCertificate stale done marker');
+  ImportAndDeleteTempFile(PidPath, 'RestoreCertificate stale pid');
+  SaveStringToFile(ScriptPath, BuildRemoveSigningCertScript, False);
+
+  PSParams :=
+    BuildPSNamedParam('OutPath', OutPath) + ' ' +
+    BuildPSNamedParam('DonePath', DonePath) + ' ' +
+    BuildPSNamedParam('PidPath', PidPath) + ' ' +
+    BuildPSNamedParam('Thumbprint', Thumbprint) + ' ' +
+    BuildPSNamedParam('RemoveRoot', ChangeYesNo(RemoveRoot)) + ' ' +
+    BuildPSNamedParam('RemoveMy', ChangeYesNo(RemoveMy));
+
+  LogDebug('Restore [' + Section + ']: removing certificate ' + Copy(Thumbprint, 1, 8) +
+    '... (Trusted Root=' + ChangeYesNo(RemoveRoot) + ', Personal=' + ChangeYesNo(RemoveMy) +
+    ') | timeout=' + IntToStr(PS_TIMEOUT_CAPTURE) + 'ms');
+  TimedOut := False;
+  ExecPSScriptTracked(ScriptPath, PSParams, DonePath, PidPath, 'RestoreCertificate',
+    PS_TIMEOUT_CAPTURE, ResultCode, TimedOut);
+  ImportAndDeleteTempFile(ScriptPath, 'RestoreCertificate script');
+  ImportAndDeleteTempFile(PidPath, 'RestoreCertificate pid');
+  ImportAndDeleteTempFile(DonePath, 'RestoreCertificate done marker');
+  if TimedOut then
+    LogError('Restore [' + Section + ']: the certificate removal script TIMED OUT after ' +
+      IntToStr(PS_TIMEOUT_CAPTURE) + 'ms and was terminated');
+
+  // A store the installer never touched needs nothing done, so it starts out as OK.
+  RootOK := not RemoveRoot;
+  MyOK := not RemoveMy;
+  RootState := 'skipped';
+  MyState := 'skipped';
+  if FileExists(OutPath) then
+  begin
+    SL := TStringList.Create;
+    try
+      try
+        SL.LoadFromFile(OutPath);
+        for i := 0 to SL.Count - 1 do
+        begin
+          // StripBom: "ROOT=" is the FIRST line this script writes, so it is the one
+          // that can carry the byte-order mark.
+          Line := Trim(StripBom(SL[i]));
+          if Copy(Line, 1, 5) = 'ROOT=' then
+          begin
+            RootState := Copy(Line, 6, Length(Line));
+            RootOK := (RootState = 'removed') or (RootState = 'absent');
+          end
+          else if Copy(Line, 1, 3) = 'MY=' then
+          begin
+            MyState := Copy(Line, 4, Length(Line));
+            MyOK := (MyState = 'removed') or (MyState = 'absent');
+          end
+          else
+            LogDebug('Restore [' + Section + ']: certificate script: ' + Line);
+        end;
+      except
+        LogWarn('Restore [' + Section + ']: could not read ' + OutPath);
+      end;
+    finally
+      SL.Free;
+    end;
+  end
+  else
+    LogWarn('Restore [' + Section + ']: the certificate removal script produced no output - ' +
+      'nothing can be said about the stores');
+
+  ImportAndDeleteTempFile(OutPath, 'RestoreCertificate output');
+
+  if RootOK and MyOK then
+  begin
+    LogInfo('Restore [' + Section + ']: certificate "' + Subject + '" (' +
+      Copy(Thumbprint, 1, 8) + '...) is out of the stores (Trusted Root: ' + RootState +
+      ', Personal: ' + MyState + ')');
+    LogAudit('certificate', 'restore', Thumbprint, 'removed', 'restore-record');
+  end
+  else
+  begin
+    LogWarn('Restore [' + Section + ']: certificate "' + Subject + '" (' +
+      Copy(Thumbprint, 1, 8) + '...) is still in a store the installer put it in ' +
+      '(Trusted Root: ' + RootState + ', Personal: ' + MyState + ') - remove it by hand');
+    LogAudit('certificate', 'restore', Thumbprint, 'not-removed', 'restore-record');
+  end;
+
+  Result := RegOK and RootOK and MyOK;
+end;
+
+// Undoes everything the changes file describes. Every [Registry.*], [File.*] and
+// [Certificate.*] section is walked, so a kind of change a later build records is
+// restored without touching this code. [Info] is skipped (it describes the file, not
+// the machine). A section whose prefix is none of the known families is reported as
+// NOT restored, so the file is kept instead of being deleted with that change still
+// in place. True only when nothing was left undone - an item somebody else has
+// changed since the install counts as left undone, so the file is kept and the
 // decision stays visible.
 function RestoreAllChanges: Boolean;
 var
@@ -4943,7 +5807,11 @@ begin
       if (Length(Line) > 2) and (Line[1] = '[') and (Line[Length(Line)] = ']') then
       begin
         Section := Copy(Line, 2, Length(Line) - 2);
-        if Copy(Section, 1, 9) = 'Registry.' then
+        if CompareText(Section, 'Info') = 0 then
+        begin
+          // The file describing itself, not a change to the machine.
+        end
+        else if Copy(Section, 1, 9) = 'Registry.' then
         begin
           if not RestoreRegistryFromChanges(Section) then
             Result := False;
@@ -4952,6 +5820,18 @@ begin
         begin
           if not RestoreFileFromChanges(Section) then
             Result := False;
+        end
+        else if Copy(Section, 1, 12) = 'Certificate.' then
+        begin
+          if not RestoreCertificateFromChanges(Section) then
+            Result := False;
+        end
+        else
+        begin
+          LogWarn('RestoreAllChanges: section [' + Section + '] is a kind of change this ' +
+            'build does not know how to undo - left in place');
+          LogAudit('changes-file', 'restore', Section, 'unknown-section', 'restore-record');
+          Result := False;
         end;
       end;
     end;
@@ -7545,48 +8425,73 @@ end;
 // keys itself, so the trust entry needs no child process.
 procedure PreTrustRDPCertCurrentUser;
 var
-  Changed: Boolean;
   OpTick: Cardinal;
   LauncherName: string;
   LauncherSid: string;
+  CL: TStringList;
 begin
   LogEntry('PreTrustRDPCertCurrentUser');
   OpTick := GetTickCount;
 
-  // FIELD LESSON (log 20261129-134741): HKCU under an elevated installer is
-  // the ELEVATED ADMIN's hive, but the person who double-clicks the shortcut
-  // is the LAUNCHER (a non-admin "Main" in that log, elevated via "Run as
-  // different user"). The consent-suppression entry must live in the
-  // LAUNCHER's hive or mstsc shows the certificate prompt every launch.
-  // The interactive user's SID is resolved through ProfileList (the same
-  // mechanism GetInteractiveDesktop uses) and the value is written to
-  // HKU\<SID>\...\LocalDevices directly.
-  LauncherName := GetInteractiveUserName;
-  LauncherSid := '';
-  if LauncherName <> '' then
-    LauncherSid := FindSidForUserName(LauncherName);
+  // The comment block the changes-file section carries. Written only when a value is
+  // really added: a machine that already trusts 127.0.0.2 records nothing.
+  CL := TStringList.Create;
+  try
+    AddChangeComment(CL, 'What: the "don''t ask me again" trust entry for ' + RDP_LOOPBACK_IP +
+      ' in the Remote Desktop client');
+    AddChangeComment(CL, '      (LocalDevices, under the hive of the user who launches the shortcut -');
+    AddChangeComment(CL, '      ' + IntToStr(LOCALDEVICES_TRUST_VALUE) +
+      ' is the trust flag Windows itself writes when the consent prompt is accepted).');
+    AddChangeComment(CL, 'Why:  TermWrap connects to the local machine through ' + RDP_LOOPBACK_IP +
+      ', so without this');
+    AddChangeComment(CL, '      the client asks "do you trust this connection?" on every launch of a');
+    AddChangeComment(CL, '      shortcut this installer created.');
+    AddChangeComment(CL, 'Undo: delete the ' + RDP_LOOPBACK_IP + ' value under');
+    AddChangeComment(CL, '      Software\Microsoft\Terminal Server Client\LocalDevices - the prompt simply');
+    AddChangeComment(CL, '      comes back.');
 
-  if LauncherSid <> '' then
-  begin
-    RegSetDWordIfChanged(HKU, LauncherSid + '\Software\Microsoft\Terminal Server Client\LocalDevices',
-      RDP_LOOPBACK_IP, 76, 'user-consent-suppression', Changed);
-    if Changed then
-      LogInfo('PreTrustRDPCertCurrentUser: LocalDevices entry written for ' + RDP_LOOPBACK_IP +
-        ' in the LAUNCHER hive (' + LauncherName + ', SID ' + LauncherSid + ')')
+    // FIELD LESSON (log 20261129-134741): HKCU under an elevated installer is
+    // the ELEVATED ADMIN's hive, but the person who double-clicks the shortcut
+    // is the LAUNCHER (a non-admin "Main" in that log, elevated via "Run as
+    // different user"). The consent-suppression entry must live in the
+    // LAUNCHER's hive or mstsc shows the certificate prompt every launch.
+    // The interactive user's SID is resolved through ProfileList (the same
+    // mechanism GetInteractiveDesktop uses) and the value is written to
+    // HKU\<SID>\...\LocalDevices directly.
+    LauncherName := GetInteractiveUserName;
+    LauncherSid := '';
+    if LauncherName <> '' then
+      LauncherSid := FindSidForUserName(LauncherName);
+
+    if LauncherSid <> '' then
+    begin
+      // The section name carries the root, because the value goes into the LAUNCHER's
+      // own hive - the uninstall then sends its delete/restore to the same hive.
+      if RegApplyAndRecordDWord('Registry.LocalDevices.HKU.' + RDP_LOOPBACK_IP, CL, HKU, 'HKU',
+        LauncherSid + '\Software\Microsoft\Terminal Server Client\LocalDevices',
+        RDP_LOOPBACK_IP, LOCALDEVICES_TRUST_VALUE, 'user-consent-suppression') then
+        LogInfo('PreTrustRDPCertCurrentUser: LocalDevices entry for ' + RDP_LOOPBACK_IP +
+          ' is in place in the LAUNCHER hive (' + LauncherName + ', SID ' + LauncherSid + ')')
+      else
+        LogWarn('PreTrustRDPCertCurrentUser: could not write the LocalDevices entry for ' +
+          RDP_LOOPBACK_IP + ' in the launcher hive (' + LauncherName + ')');
+    end
     else
-      LogDebug('PreTrustRDPCertCurrentUser: LocalDevices entry already present in the launcher hive (' + LauncherName + ')');
-  end
-  else
-  begin
-    // Fallback: the elevated process's own HKCU (better than nothing when the
-    // launcher could not be resolved - e.g. services contexts).
-    RegSetDWordIfChanged(HKCU, 'Software\Microsoft\Terminal Server Client\LocalDevices',
-      RDP_LOOPBACK_IP, 76, 'user-consent-suppression', Changed);
-    if Changed then
-      LogInfo('PreTrustRDPCertCurrentUser: LocalDevices entry written for ' + RDP_LOOPBACK_IP +
-        ' in HKCU (launcher could not be resolved; interactive user=' + LauncherName + ')')
-    else
-      LogDebug('PreTrustRDPCertCurrentUser: LocalDevices entry already present in HKCU');
+    begin
+      // Fallback: the elevated process's own HKCU (better than nothing when the
+      // launcher could not be resolved - e.g. services contexts).
+      if RegApplyAndRecordDWord('Registry.LocalDevices.HKCU.' + RDP_LOOPBACK_IP, CL, HKCU, 'HKCU',
+        'Software\Microsoft\Terminal Server Client\LocalDevices',
+        RDP_LOOPBACK_IP, LOCALDEVICES_TRUST_VALUE, 'user-consent-suppression') then
+        LogInfo('PreTrustRDPCertCurrentUser: LocalDevices entry for ' + RDP_LOOPBACK_IP +
+          ' is in place in HKCU (launcher could not be resolved; interactive user=' +
+          LauncherName + ')')
+      else
+        LogWarn('PreTrustRDPCertCurrentUser: could not write the LocalDevices entry for ' +
+          RDP_LOOPBACK_IP + ' in HKCU');
+    end;
+  finally
+    CL.Free;
   end;
 
   LogInfo('PreTrustRDPCertCurrentUser completed [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
@@ -7873,21 +8778,10 @@ end;
 //   * service account     -> SvcEnsureServiceAccount (reads "ObjectName", skips write)
 // Neither path spawns a process, and neither touches %TEMP%.
 
-procedure EnsureTermServiceRunsAsNetworkService;
-var
-  OpTick: Cardinal;
-begin
-  LogEntry('EnsureTermServiceRunsAsNetworkService');
-  OpTick := GetTickCount;
-  LogDebug('TermService account check: expected ObjectName=NT AUTHORITY\NetworkService');
-  if SvcEnsureServiceAccount('TermService', 'NT AUTHORITY\NetworkService') then
-    LogInfo('TermService account check: TermService runs as NT AUTHORITY\NetworkService')
-  else
-    LogWarn('TermService account fix: could not set ObjectName to NT AUTHORITY\NetworkService');
-  LogInfo('EnsureTermServiceRunsAsNetworkService completed [DURATION:' +
-    IntToStr(GetTickCount - OpTick) + 'ms]');
-  LogExit('EnsureTermServiceRunsAsNetworkService');
-end;
+// (The TermService account check that used to live here is now done by
+// SvcEnsureServiceAccountRecorded in the install flow, which performs the same SCM
+// write and records the account the service really had in {app}\system-changes.ini,
+// so the uninstall puts that account back instead of assuming a stock one.)
 
 // Wrapper that calls StartTermServiceEx and discards the exit code
 procedure StartTermService;
@@ -10062,18 +10956,87 @@ end;
 // RESTORE WHAT THE CHANGES FILE RECORDS
 // ---------------------------------------------------------------------------
 // Puts back every change {app}\system-changes.ini describes. Nothing here names an
-// item: it walks the file, so what is recorded today (the Windows Home extras - two
-// service hooks, three policy values, two DLLs in System32) and whatever the
-// installer starts recording there later, on any edition, is restored the same way.
-// Called from the installer's own Uninstall mode and from the standard Inno
-// uninstaller, so it must be safe to run twice and must do nothing on a machine
-// nothing was recorded on.
-procedure RestoreRecordedChanges;
+// item: it walks the file, so everything the install flow records - the TermService
+// hook, the policy and client values, the MaxInstanceCount repair, the pre-trust
+// entry, the Windows Home extras and the signing certificate - is restored the same
+// way, and a new kind of change needs no change here. Called from the installer's own
+// Uninstall mode and from the standard Inno uninstaller, so it must be safe to run
+// twice and must do nothing on a machine nothing was recorded on.
+//
+// RestartServices says whether the services whose DLL was put back should be
+// restarted now so the restored DLL is the one that loads. The installer's own
+// Uninstall mode says yes (it restarts them anyway a moment later); the standard
+// uninstaller says no, because dropping somebody's live Remote Desktop session to
+// finish an uninstall is not its call - the restored registry value is picked up the
+// next time the service starts.
+//
+// Returns True when everything in the file was put back (or there was nothing to put
+// back). False means at least one item was left undone and the file is kept - and, so
+// that keeping it survives the install folder being deleted, it is copied to
+// {commonappdata}\RDPWrapKit\unrestored\<timestamp>\ first.
+function PreserveChangesFile: string;
 var
-  ChangesFile: string;
-  UmRdpHookRecorded: Boolean;
+  DestDir, BackupSrc, BackupDst, Stamp: string;
+begin
+  Result := '';
+  Stamp := GetDateTimeString('yyyymmdd-hhnnss', #0, #0);
+  DestDir := ExpandConstant('{commonappdata}\' + CHANGES_KEEP_BASE + '\' + Stamp);
+  if not ForceDirectories(DestDir) then
+  begin
+    LogError('PreserveChangesFile: could not create ' + DestDir);
+    exit;
+  end;
+  if not CopyFile(ChangesFilePath, DestDir + '\' + FILE_SYSTEM_CHANGES, False) then
+  begin
+    LogError('PreserveChangesFile: could not copy ' + ChangesFilePath + ' to ' + DestDir);
+    exit;
+  end;
+  // The backup folder holds the original bytes of every system file the installer
+  // replaced, so a hand restore of a [File.*] item needs it too.
+  BackupSrc := ChangesBackupDir;
+  if DirExists(BackupSrc) then
+  begin
+    BackupDst := DestDir + '\' + CHANGES_BACKUP_DIR;
+    if CopyFlatDir(BackupSrc, BackupDst) then
+      LogInfo('PreserveChangesFile: copied the file backups to ' + BackupDst)
+    else
+      LogWarn('PreserveChangesFile: the file backups in ' + BackupSrc +
+        ' could not all be copied to ' + BackupDst);
+  end;
+  Result := DestDir;
+end;
+
+// Copies the files of one folder into another (the changes backup folder is flat).
+function CopyFlatDir(const SrcDir, DestDir: string): Boolean;
+var
+  FindRec: TFindRec;
+begin
+  Result := True;
+  if not ForceDirectories(DestDir) then
+  begin
+    Result := False;
+    exit;
+  end;
+  if not FindFirst(SrcDir + '\*', FindRec) then
+    exit;
+  try
+    repeat
+      if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+        if not CopyFile(SrcDir + '\' + FindRec.Name, DestDir + '\' + FindRec.Name, False) then
+          Result := False;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+function RestoreRecordedChanges(const RestartServices: Boolean): Boolean;
+var
+  ChangesFile, KeptDir: string;
+  UmRdpHookRecorded, TermServiceHookRecorded: Boolean;
   State: Cardinal;
 begin
+  Result := True;                       // nothing recorded = nothing left undone
   LogEntry('RestoreRecordedChanges');
   ChangesFile := ChangesFilePath;
   if not FileExists(ChangesFile) then
@@ -10084,9 +11047,11 @@ begin
     exit;
   end;
 
-  // If the UmRdpService hook is in the file, that service has to load its DLL again
-  // for the restore to take effect.
+  // A service whose ServiceDll was put back has to load it again for the restore to
+  // take effect - UmRdpService for the Home camera/USB hook, TermService for the
+  // TermWrap hook itself.
   UmRdpHookRecorded := ChangesFileHasSection('Registry.UmRdpService.ServiceDll');
+  TermServiceHookRecorded := ChangesFileHasSection('Registry.TermService.ServiceDll');
 
   LogSectionHeader('RESTORING WHAT IS RECORDED IN ' + FILE_SYSTEM_CHANGES);
   LogKeyValue('ChangesFile', ChangesFile);
@@ -10096,10 +11061,37 @@ begin
     DeleteFile(ChangesFile);
     if DirExists(ChangesBackupDir) then
       DelTree(ChangesBackupDir, True, True, True);
+    Result := True;
   end
   else
+  begin
+    Result := False;
     LogWarn('RestoreRecordedChanges: at least one recorded change was NOT put back - ' +
       ChangesFile + ' is kept so the rest can be restored by hand');
+    KeptDir := PreserveChangesFile;
+    if KeptDir <> '' then
+      LogWarn('RestoreRecordedChanges: the changes file and its backups were COPIED to ' +
+        KeptDir + ' so they survive the install folder being removed')
+    else
+      LogError('RestoreRecordedChanges: the copy to ' + ExpandConstant('{commonappdata}\' +
+        CHANGES_KEEP_BASE) + ' FAILED - the file is only in ' + ChangesFile +
+        ', which the uninstall is about to remove');
+  end;
+
+  if RestartServices and TermServiceHookRecorded then
+  begin
+    State := 0;
+    if WinQueryServiceState('TermService', State) and (State = SVC_STATE_RUNNING) then
+    begin
+      if SvcStop('TermService', PS_TIMEOUT_QUERY) and SvcStart('TermService', PS_TIMEOUT_QUERY) then
+        LogInfo('RestoreRecordedChanges: TermService restarted on the restored DLL')
+      else
+        LogWarn('RestoreRecordedChanges: TermService did not restart on the restored DLL - ' +
+          'a restart is needed before it stops loading TermWrap');
+    end
+    else
+      LogInfo('RestoreRecordedChanges: TermService loads the restored DLL when Remote Desktop Services starts');
+  end;
 
   if UmRdpHookRecorded then
   begin
@@ -10119,14 +11111,31 @@ begin
   LogExit('RestoreRecordedChanges');
 end;
 
-function ShouldApplyRegistryEntries: Boolean;
+// Last-resort un-hook for a machine with NO changes file for this item (an install
+// from before the changes file existed, or one somebody deleted): when the service's
+// ServiceDll still points at the exact file this installer put there, put the stock
+// Windows DLL back. A ServiceDll that points anywhere else is somebody else's decision
+// and is left alone - the uninstall removes what THIS installer did, nothing more.
+procedure RestoreStockServiceDllIfOurs(const ParamsKey, OurPath, StockPath, Section: string);
+var
+  Current: string;
 begin
-  LogEntry('ShouldApplyRegistryEntries');
-  // Edit Shortcut Settings mode should only launch mstsc /edit and avoid
-  // unrelated installer-side registry changes.
-  Result := SelectedInstallMode <> installModeEditShortcuts;
-  LogDebug('ShouldApplyRegistryEntries: SelectedInstallMode=' + IntToStr(SelectedInstallMode) + ' returning ' + BoolToStr(Result));
-  LogExit('ShouldApplyRegistryEntries');
+  if not RegQueryStringValue(HKLM, ParamsKey, 'ServiceDll', Current) then
+  begin
+    LogDebug('Uninstall: ' + ParamsKey + '\ServiceDll is not set - nothing to un-hook');
+    exit;
+  end;
+  if CompareText(Trim(Current), Trim(OurPath)) <> 0 then
+  begin
+    LogDebug('Uninstall: ' + ParamsKey + '\ServiceDll is "' + Current +
+      '" which is not ours - left alone');
+    exit;
+  end;
+  if RegApplyString(HKLM, ParamsKey, 'ServiceDll', StockPath, 'uninstall-restore-stock-dll') then
+    LogWarn('Uninstall: ' + ParamsKey + '\ServiceDll still pointed at ' + OurPath +
+      ' with no recorded original ([' + Section + ']) - put the stock ' + StockPath + ' back')
+  else
+    LogWarn('Uninstall: could not put the stock ' + StockPath + ' back for ' + ParamsKey);
 end;
 
 // Called when the user clicks Cancel (or closes the wizard) or when the
@@ -15186,12 +16195,15 @@ var
   PortNumber: Cardinal;
   StepName: string;
   UnlimitedSessionsChanged: Boolean;
+  // The comment block of the change being recorded (What / Why / Undo lines).
+  CL: TStringList;
 begin
   if CurStep = ssInstall then StepName := 'ssInstall'
   else if CurStep = ssPostInstall then StepName := 'ssPostInstall'
   else StepName := 'ssDone';
   LogEntry('CurStepChanged');
   LogDebug('CurStepChanged: CurStep=' + StepName + ' SelectedInstallMode=' + IntToStr(SelectedInstallMode));
+  CL := TStringList.Create;
   BusyDepth := BusyDepth + 1;
   try
   if CurStep = ssInstall then
@@ -15313,18 +16325,25 @@ begin
       
       // No TermWrap uninstall step configured: restore defaults and remove payload
       SetStepInProgress(StepRemoveFolder, TXT_RemoveFolder);
-      // Everything the changes file records is restored FIRST: today that is the
-      // Windows Home extras (two service hooks, three policy values, two System32
-      // DLLs) and later whatever else the installer starts recording there. It has
-      // to run before the hard-coded stock values below, or those would overwrite
-      // the hooks and the restore would find nothing that still matches what the
-      // installer wrote. It also has to run before the folder is removed - the
-      // changes file lives there. A no-op on a machine nothing was recorded on.
-      RestoreRecordedChanges;
-      RegApplyString(HKLM, REG_TERMSERVICE_PARAMS, 'ServiceDll',
-        ExpandConstant('{sys}\termsrv.dll'), 'uninstall-restore-stock-dll');
-      RegApplyString(HKLM, REG_UMRDPSERVICE_PARAMS, 'ServiceDll',
-        ExpandConstant('{sys}\umrdp.dll'), 'uninstall-restore-stock-dll');
+      // Everything the changes file describes is put back FIRST: the TermService and
+      // UmRdpService hooks, the policy and client values, MaxInstanceCount, the
+      // pre-trust entry, the Windows Home extras (two System32 DLLs and three policy
+      // values) and the signing certificate. This has to happen before the folder is
+      // removed (the changes file lives there) and before the fallback below could
+      // overwrite a hook with a stock value. A no-op on a machine nothing was
+      // recorded on.
+      if not RestoreRecordedChanges(True) then
+        LogWarn('Uninstall: the restore was incomplete - the changes file was copied to ' +
+          ExpandConstant('{commonappdata}\' + CHANGES_KEEP_BASE) + ' so it survives this folder');
+      // Fallback for a machine whose changes file is missing (an install from before
+      // the changes file existed, or one somebody deleted): put the stock Windows DLL
+      // back ONLY when the ServiceDll still points at the exact file this installer
+      // put there. A ServiceDll that points anywhere else is somebody else's decision
+      // and is left alone.
+      RestoreStockServiceDllIfOurs(REG_TERMSERVICE_PARAMS, AppBin(FILE_TERMWRAP),
+        ExpandConstant('{sys}\termsrv.dll'), 'Registry.TermService.ServiceDll');
+      RestoreStockServiceDllIfOurs(REG_UMRDPSERVICE_PARAMS, AppBin(FILE_UMWRAP),
+        ExpandConstant('{sys}\umrdp.dll'), 'Registry.UmRdpService.ServiceDll');
       // If an old TermWrap folder exists, remove it
       if DirExists(AppRoot) then
         DelTree(AppRoot, True, True, True);
@@ -15530,9 +16549,11 @@ begin
       // are left alone here so this mode never creates policy values the user did
       // not ask for.
       UnlimitedSessionsChanged := False;
-      EnsureUnlimitedMaxInstanceCount(REG_TS_POLICIES, 'policy', False,
+      // '' = write without recording: this page changes what the USER asked for, so
+      // the uninstall must not undo it (only the install flow records).
+      EnsureUnlimitedMaxInstanceCount('', CL, REG_TS_POLICIES, 'policy', False,
         'repair-unlimited-sessions', UnlimitedSessionsChanged);
-      EnsureUnlimitedMaxInstanceCount(REG_RDP_TCP, 'listener', False,
+      EnsureUnlimitedMaxInstanceCount('', CL, REG_RDP_TCP, 'listener', False,
         'repair-unlimited-sessions', UnlimitedSessionsChanged);
 
       // Restart RDP Service if requested
@@ -15699,33 +16720,83 @@ begin
       // TermWrap files are bundled and copied earlier; no external installer to run.
       WaitWithUI(SLEEP_SHORT);
       
+      // Every write below goes through RegApplyAndRecord* / the recorded variant of
+      // the MaxInstanceCount repair: the value the machine held a moment before is
+      // written to {app}\system-changes.ini as the Original, so the uninstall puts
+      // back what was really there instead of a hard-coded "stock" value - and a
+      // write that changes nothing records nothing.
+
       // Set ServiceDll to TermWrap
       LogSectionHeader('REGISTRY: TermWrap service configuration');
-      if RegApplyString(HKLM, REG_TERMSERVICE_PARAMS, 'ServiceDll', AppBin(FILE_TERMWRAP), 'core-service-dll-hook') then
+      CL.Clear;
+      AddChangeComment(CL, 'What: the DLL Remote Desktop Services (TermService) loads - its ServiceDll.');
+      AddChangeComment(CL, 'Why:  TermWrap works by REPLACING that DLL with its own TermWrap.dll, which');
+      AddChangeComment(CL, '      is what allows more than one Remote Desktop session on editions that');
+      AddChangeComment(CL, '      are licensed for one. The Original below is what Windows had there');
+      AddChangeComment(CL, '      before the install - normally %SystemRoot%\System32\termsrv.dll.');
+      AddChangeComment(CL, 'Undo: set ServiceDll back to the Original value, then restart the "Remote');
+      AddChangeComment(CL, '      Desktop Services" service in services.msc (or reboot).');
+      if RegApplyAndRecordString('Registry.TermService.ServiceDll', CL, HKLM, 'HKLM',
+        REG_TERMSERVICE_PARAMS, 'ServiceDll', AppBin(FILE_TERMWRAP), 'core-service-dll-hook') then
         WriteInstallerLog('Registry: Set TermService ServiceDll=' + AppBin(FILE_TERMWRAP))
       else
         WriteInstallerLog('Registry: FAILED to set TermService ServiceDll');
 
       // Enable RDP connections
-      if RegApplyDWord(HKLM, REG_TERMINAL_SERVER, 'fDenyTSConnections', 0, 'core-enable-rdp') then
+      CL.Clear;
+      AddChangeComment(CL, 'What: "Remote Desktop" on/off (fDenyTSConnections).');
+      AddChangeComment(CL, 'Why:  TermWrap can only accept incoming connections when Remote Desktop is');
+      AddChangeComment(CL, '      enabled. 0 = enabled, 1 = disabled.');
+      AddChangeComment(CL, 'Undo: set fDenyTSConnections back to the Original value (1 on a machine that');
+      AddChangeComment(CL, '      shipped with Remote Desktop off) - Settings > System > Remote Desktop');
+      AddChangeComment(CL, '      switches the same value.');
+      if RegApplyAndRecordDWord('Registry.TerminalServer.fDenyTSConnections', CL, HKLM, 'HKLM',
+        REG_TERMINAL_SERVER, 'fDenyTSConnections', 0, 'core-enable-rdp') then
         WriteInstallerLog('Registry: Set fDenyTSConnections=0 (RDP enabled)')
       else
         WriteInstallerLog('Registry: FAILED to set fDenyTSConnections');
 
       // Require single session per user (prevents multiple concurrent RDP sessions for same account)
-      if RegApplyDWord(HKLM, REG_TERMINAL_SERVER, 'fSingleSessionPerUser', 1, 'core-single-session') then
+      CL.Clear;
+      AddChangeComment(CL, 'What: whether one account may hold more than one Remote Desktop session at a');
+      AddChangeComment(CL, '      time (fSingleSessionPerUser).');
+      AddChangeComment(CL, 'Why:  the installer limits each account to one session, which is what the');
+      AddChangeComment(CL, '      session-per-user model TermWrap is set up for expects. 1 = one session per');
+      AddChangeComment(CL, '      user, 0 = an account may log on to several sessions at once.');
+      AddChangeComment(CL, 'Undo: set fSingleSessionPerUser back to the Original value.');
+      if RegApplyAndRecordDWord('Registry.TerminalServer.fSingleSessionPerUser', CL, HKLM, 'HKLM',
+        REG_TERMINAL_SERVER, 'fSingleSessionPerUser', 1, 'core-single-session') then
         WriteInstallerLog('Registry: Set fSingleSessionPerUser=1 (single session per user)')
       else
         WriteInstallerLog('Registry: FAILED to set fSingleSessionPerUser');
 
       // Allow RDP client to remain connected when minimized
-      if RegApplyDWord(HKLM, 'Software\Microsoft\Terminal Server Client', 'RemoteDesktop_SuppressWhenMinimized', 2, 'client-ux-default') then
+      CL.Clear;
+      AddChangeComment(CL, 'What: this machine''s Remote Desktop client behaviour when its window is');
+      AddChangeComment(CL, '      minimised (RemoteDesktop_SuppressWhenMinimized), machine-wide.');
+      AddChangeComment(CL, 'Why:  2 keeps a session connected while the client window is minimised, so a');
+      AddChangeComment(CL, '      connection is not dropped by accident.');
+      AddChangeComment(CL, 'Undo: set it back to the Original value (Windows'' own default is unticked in');
+      AddChangeComment(CL, '      the client''s Experience tab, which writes a different value).');
+      if RegApplyAndRecordDWord('Registry.TerminalServerClient.RemoteDesktop_SuppressWhenMinimized',
+        CL, HKLM, 'HKLM', 'Software\Microsoft\Terminal Server Client',
+        'RemoteDesktop_SuppressWhenMinimized', 2, 'client-ux-default') then
         WriteInstallerLog('Registry: Set RemoteDesktop_SuppressWhenMinimized=2 (allow minimized RDP)')
       else
         WriteInstallerLog('Registry: FAILED to set RemoteDesktop_SuppressWhenMinimized');
 
       // Accept RDP launch consent prompt by default
-      if RegApplyDWord(HKCU, 'Software\Microsoft\Terminal Server Client', 'RdpLaunchConsentAccepted', 1, 'client-ux-default') then
+      CL.Clear;
+      AddChangeComment(CL, 'What: the "Remote Desktop Connection will connect to..." consent prompt of the');
+      AddChangeComment(CL, '      current user (RdpLaunchConsentAccepted, under that user''s own hive).');
+      AddChangeComment(CL, 'Why:  the installer launches shortcuts it created for this user; accepting the');
+      AddChangeComment(CL, '      prompt once (what clicking "Don''t ask me again" writes) keeps those');
+      AddChangeComment(CL, '      launches unimpeded.');
+      AddChangeComment(CL, 'Undo: delete the value, or set it back to the Original value - both simply');
+      AddChangeComment(CL, '      bring the prompt back.');
+      if RegApplyAndRecordDWord('Registry.HKCU.TerminalServerClient.RdpLaunchConsentAccepted',
+        CL, HKCU, 'HKCU', 'Software\Microsoft\Terminal Server Client',
+        'RdpLaunchConsentAccepted', 1, 'client-ux-default') then
         WriteInstallerLog('Registry: Set RdpLaunchConsentAccepted=1 (consent accepted)')
       else
         WriteInstallerLog('Registry: FAILED to set RdpLaunchConsentAccepted');
@@ -15738,19 +16809,55 @@ begin
       // is written even when absent (unchanged behaviour); the listener copy is
       // only raised so the stock 0xFFFFFFFF default is never downgraded to 999999.
       UnlimitedSessionsChanged := False;
-      EnsureUnlimitedMaxInstanceCount(REG_TS_POLICIES, 'policy', True,
-        'core-unlimited-sessions', UnlimitedSessionsChanged);
-      EnsureUnlimitedMaxInstanceCount(REG_RDP_TCP, 'listener', False,
-        'core-unlimited-sessions', UnlimitedSessionsChanged);
+      CL.Clear;
+      AddChangeComment(CL, 'What: the group policy "Limit number of connections" (MaxInstanceCount).');
+      AddChangeComment(CL, 'Why:  1 means ONE Remote Desktop session for the whole machine - the classic');
+      AddChangeComment(CL, '      "it only lets me have one session at a time" report. It is raised to ' +
+        IntToStr(RDP_MAX_CONNECTIONS_UNLIMITED) + ' (unlimited).');
+      AddChangeComment(CL, '      The value did not exist before the install unless Original says otherwise.');
+      AddChangeComment(CL, 'Undo: set MaxInstanceCount back to the Original value, or delete it when');
+      AddChangeComment(CL, '      Original is ' + CHG_ABSENT + '.');
+      EnsureUnlimitedMaxInstanceCount('Registry.TerminalServices.MaxInstanceCount', CL,
+        REG_TS_POLICIES, 'policy', True, 'core-unlimited-sessions', UnlimitedSessionsChanged);
+      CL.Clear;
+      AddChangeComment(CL, 'What: the same "Limit number of connections" value, on the RDP-Tcp listener');
+      AddChangeComment(CL, '      (tsconfig.msc -> RDP-Tcp -> Network Adapter -> Maximum connections).');
+      AddChangeComment(CL, 'Why:  a connection limit on the listener caps the machine just as the policy');
+      AddChangeComment(CL, '      does, so a restrictive value here is raised to ' +
+        IntToStr(RDP_MAX_CONNECTIONS_UNLIMITED) + ' as well.');
+      AddChangeComment(CL, '      Windows'' own unlimited value is 0xFFFFFFFF, so this normally changes');
+      AddChangeComment(CL, '      nothing and is then not recorded at all.');
+      AddChangeComment(CL, 'Undo: set it back to the Original value.');
+      EnsureUnlimitedMaxInstanceCount('Registry.RdpTcp.MaxInstanceCount', CL,
+        REG_RDP_TCP, 'listener', False, 'core-unlimited-sessions', UnlimitedSessionsChanged);
 
       // Disable RDP client UDP transport by default: prevents RDP lag/stutter in many cases
-      if RegApplyDWord(HKLM, REG_TS_POLICIES + '\Client', 'fClientDisableUDP', 1, 'perf-tweak-tcp-only') then
+      CL.Clear;
+      AddChangeComment(CL, 'What: the group policy that turns off the RDP client''s UDP transport');
+      AddChangeComment(CL, '      (fClientDisableUDP under ...\Terminal Services\Client).');
+      AddChangeComment(CL, 'Why:  1 forces the connection over TCP, which removes a common cause of');
+      AddChangeComment(CL, '      stutter and dropped frames on lossy or Wi-Fi links.');
+      AddChangeComment(CL, 'Undo: set fClientDisableUDP back to the Original value (0 or absent lets the');
+      AddChangeComment(CL, '      client use UDP again).');
+      if RegApplyAndRecordDWord('Registry.TerminalServices.Client.fClientDisableUDP', CL, HKLM,
+        'HKLM', REG_TS_POLICIES + '\Client', 'fClientDisableUDP', 1, 'perf-tweak-tcp-only') then
         WriteInstallerLog('Registry: Set fClientDisableUDP=1 (UDP transport disabled)')
       else
         WriteInstallerLog('Registry: FAILED to set fClientDisableUDP');
 
-      // Ensure TermService runs under the expected service account.
-      EnsureTermServiceRunsAsNetworkService;
+      // Ensure TermService runs under the expected service account. Recorded too: a
+      // service account is a machine setting like any other, and the account this
+      // replaces is whatever the service really had (normally NetworkService, in
+      // which case nothing is written and nothing is recorded).
+      CL.Clear;
+      AddChangeComment(CL, 'What: the account the Remote Desktop Services service runs as (ObjectName).');
+      AddChangeComment(CL, 'Why:  TermWrap is loaded by that service, and services that log on as a');
+      AddChangeComment(CL, '      user account can be denied the privileges it needs; NT AUTHORITY\Network');
+      AddChangeComment(CL, '      Service is what Windows itself uses, so this normally changes nothing.');
+      AddChangeComment(CL, 'Undo: set ObjectName back to the Original value, then reboot (the Service');
+      AddChangeComment(CL, '      Control Manager caches a service account until the next start).');
+      SvcEnsureServiceAccountRecorded('Registry.TermService.ObjectName', CL, 'TermService',
+        'NT AUTHORITY\NetworkService', 'required-service-account');
 
 
       // Windows Home only: UmWrap.dll (camera and USB redirection) and EndpWrap.dll
@@ -15963,6 +17070,7 @@ begin
     end;
   end;
   finally
+    CL.Free;
     BusyDepth := BusyDepth - 1;
     if BusyDepth < 0 then BusyDepth := 0;
   end;
@@ -15973,25 +17081,23 @@ begin
   // Handle removal when using the standard uninstaller
   if CurUninstallStep = usUninstall then
   begin
-    // Remove the RDP pre-trust entry written by PreTrustRDPCertCurrentUser.
-    // This is a single registry delete, done in-process.
-    if RegDeleteValue(HKCU, 'Software\Microsoft\Terminal Server Client\LocalDevices',
-      RDP_LOOPBACK_IP) then
-    begin
-      LogInfo('Uninstall: removed LocalDevices pre-trust entry for ' + RDP_LOOPBACK_IP);
-      LogAudit('registry-change', 'delete-value',
-        'HKCU\Software\Microsoft\Terminal Server Client\LocalDevices\' + RDP_LOOPBACK_IP,
-        'removed', 'uninstall-cleanup');
-    end
-    else
-      LogDebug('Uninstall: no LocalDevices pre-trust entry to remove');
-
-    // Undo everything {app}\system-changes.ini records - today the Windows Home
-    // extras (two service hooks, three policy values, two DLLs in System32), later
-    // whatever else the installer records there. The file still exists at this point
-    // (the uninstaller removes the installed files after this step), so a machine
-    // nothing was recorded on is a no-op and running it twice is safe.
-    RestoreRecordedChanges;
+    // Undo everything {app}\system-changes.ini records: the TermService ServiceDll
+    // hook, the policy and client values, MaxInstanceCount, the LocalDevices
+    // pre-trust entry, the Windows Home extras (two System32 DLLs, three policy
+    // values, the UmRdpService hook) and the signing certificate. The pre-trust entry
+    // is restored FROM THE FILE now, instead of the blind delete that used to be here
+    // - a value the user already had before the install is put back, not lost.
+    //
+    // The file still exists at this point (the uninstaller removes the installed
+    // files after this step), so a machine nothing was recorded on is a no-op and
+    // running it twice is safe.
+    //
+    // Services are NOT restarted here: dropping somebody's live Remote Desktop
+    // session to finish an uninstall is not the uninstaller's call. The restored
+    // registry values are picked up the next time the service starts.
+    if not RestoreRecordedChanges(False) then
+      LogWarn('Uninstall: the restore was incomplete - the changes file was copied to ' +
+        ExpandConstant('{commonappdata}\' + CHANGES_KEEP_BASE));
   end;
 end;
 
