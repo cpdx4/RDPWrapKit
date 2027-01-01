@@ -319,6 +319,12 @@ var
   SelectedShortcutPaths: TStringList;
   FinishedExampleImage: TBitmapImage;
   FinishedShortcutImage: TBitmapImage;
+  // Finish-page closing sentence whose "shortcut" word is a clickable link. The
+  // summary label is plain text, so the sentence is three labels: lead-in text,
+  // the link itself, and the tail (see BuildFinishShortcutLinkSentence).
+  FinishedShortcutLead: TLabel;
+  FinishedShortcutLink: TLabel;
+  FinishedShortcutTail: TLabel;
   EditShortcutAdvancedImage: TBitmapImage;
   EditShortcutAdvancedLabel: TLabel;
   AdvancedEditShortcutPath: string;  // Set during ssPostInstall to trigger unsign→mstsc→resign for new-shortcut advanced editing
@@ -436,6 +442,9 @@ var
   PendingDebugCleanupFiles: TStringList;
   UsersList: TStringList;
   CreatedUsersList: TStringList;  // Store usernames to display on finish page
+  // Full Desktop paths of the .rdp shortcuts this run actually created, in
+  // creation order. The Finish page links the word "shortcut" to the FIRST one.
+  CreatedShortcutPaths: TStringList;
   CurrentUserIndex: Integer;
   // Layout helpers for step labels
   StepLeftPos: Integer;
@@ -11719,6 +11728,155 @@ begin
   Result := GetInteractiveDesktop + '\' + ShortcutFileName;
 end;
 
+// Records the full Desktop path of a shortcut this run actually created so the
+// Finish page can link straight to it. Only files that exist are recorded, and
+// each path is recorded once, so re-runs of the same shortcut never duplicate.
+procedure RecordCreatedShortcut(const ShortcutPath: string);
+begin
+  if not Assigned(CreatedShortcutPaths) then
+    CreatedShortcutPaths := TStringList.Create;
+  if (ShortcutPath = '') or (not FileExists(ShortcutPath)) then
+  begin
+    LogDebug('RecordCreatedShortcut: not recording missing file "' + ShortcutPath + '"');
+    exit;
+  end;
+  if CreatedShortcutPaths.IndexOf(ShortcutPath) >= 0 then
+    exit;
+  CreatedShortcutPaths.Add(ShortcutPath);
+  LogDebug('RecordCreatedShortcut: ' + ShortcutPath + ' (total=' +
+    IntToStr(CreatedShortcutPaths.Count) + ')');
+end;
+
+// Full path of the first shortcut created by this run (the target of the Finish
+// page link). Falls back to recomputing the Desktop path from the user lists so
+// the link still resolves if nothing was recorded.
+function ResolveFirstCreatedShortcutPath: string;
+var
+  i: Integer;
+  Candidate: string;
+  User: string;
+  Pass: string;
+begin
+  Result := '';
+  if Assigned(CreatedShortcutPaths) then
+  begin
+    for i := 0 to CreatedShortcutPaths.Count - 1 do
+    begin
+      if FileExists(CreatedShortcutPaths[i]) then
+      begin
+        Result := CreatedShortcutPaths[i];
+        exit;
+      end;
+    end;
+    // Nothing on disk any more: keep the recorded path so the reveal handler can
+    // report the expected location instead of an empty string.
+    if CreatedShortcutPaths.Count > 0 then
+      Result := CreatedShortcutPaths[0];
+  end;
+
+  if Result <> '' then
+    exit;
+
+  if Assigned(CreatedUsersList) then
+  begin
+    for i := 0 to CreatedUsersList.Count - 1 do
+    begin
+      Candidate := GetShortcutPathForUser(CreatedUsersList[i]);
+      if FileExists(Candidate) then
+      begin
+        Result := Candidate;
+        exit;
+      end;
+      if (Result = '') and (Candidate <> '') then
+        Result := Candidate;
+    end;
+  end;
+
+  if Result <> '' then
+    exit;
+
+  if Assigned(ShortcutsList) then
+  begin
+    for i := 0 to ShortcutsList.Count - 1 do
+    begin
+      User := '';
+      Pass := '';
+      ParseUserEntry(ShortcutsList[i], User, Pass);
+      if User <> '' then
+      begin
+        Candidate := GetShortcutPathForUser(User);
+        if FileExists(Candidate) then
+        begin
+          Result := Candidate;
+          exit;
+        end;
+        if (Result = '') and (Candidate <> '') then
+          Result := Candidate;
+      end;
+    end;
+  end;
+end;
+
+// Reveals the created shortcut in Windows Explorer with the file selected. This
+// is the same reveal behaviour as "Show Install Log" (RevealInstallLog): the file
+// is highlighted inside its folder rather than launched. An empty argument means
+// "the first shortcut created by this run".
+procedure RevealShortcutInExplorer(const ShortcutPath: string);
+var
+  ResultCode: Integer;
+  Path: string;
+  FolderPath: string;
+begin
+  LogEntry('RevealShortcutInExplorer');
+  Path := ShortcutPath;
+  if Path = '' then
+    Path := ResolveFirstCreatedShortcutPath;
+  WriteInstallerLog('User requested the created shortcut (reveal: ' + Path + ')');
+
+  if (Path <> '') and FileExists(Path) then
+  begin
+    // "/select,<file>" opens the containing folder and highlights the file.
+    if ShellExec('open', 'explorer.exe', '/select,"' + Path + '"', '',
+      SW_SHOWNORMAL, ewNoWait, ResultCode) then
+    begin
+      LogExit('RevealShortcutInExplorer');
+      exit;
+    end;
+    LogWarn('RevealShortcutInExplorer: ShellExec explorer /select failed');
+  end
+  else
+    LogWarn('RevealShortcutInExplorer: shortcut not found at "' + Path + '"');
+
+  // Fallback: at least show the folder that holds the shortcut, so the user can
+  // still find it on the Desktop instead of getting an error.
+  if Path <> '' then
+    FolderPath := ExtractFileDir(Path)
+  else
+    FolderPath := GetInteractiveDesktop;
+  if (FolderPath = '') or (not DirExists(FolderPath)) then
+  begin
+    MsgBox('The shortcut could not be found at:' + #13#10#13#10 + Path,
+      mbError, MB_OK);
+    LogExit('RevealShortcutInExplorer');
+    exit;
+  end;
+  if not ShellExec('open', 'explorer.exe', '"' + FolderPath + '"', '',
+    SW_SHOWNORMAL, ewNoWait, ResultCode) then
+  begin
+    LogWarn('RevealShortcutInExplorer: ShellExec explorer on folder failed');
+    MsgBox('Failed to open Windows Explorer at:' + #13#10#13#10 + FolderPath,
+      mbError, MB_OK);
+  end;
+  LogExit('RevealShortcutInExplorer');
+end;
+
+// Finish-page link handler: opens the first created shortcut with the file
+// highlighted (thin wrapper so the shared reveal logic stays reusable).
+procedure OnFinishShortcutLinkClick(Sender: TObject);
+begin
+  RevealShortcutInExplorer('');
+end;
+
 procedure CreateRDPShortcut(const UserName, Password, CreationSource: string);
 var
   ResultCode: Integer;
@@ -11776,6 +11934,7 @@ begin
       LogWarn('CreateRDPShortcut: RDP file NOT FOUND after direct write: ' + RDPPath);
 
     SignRdpFile(RDPPath);
+    RecordCreatedShortcut(RDPPath);
     SecureCleanupTempFiles(UserName);
     LogInfo('CreateRDPShortcut: Completed for ' + UserName + ' [DURATION:' + IntToStr(GetTickCount - OpTick) + 'ms]');
     LogExit('CreateRDPShortcut');
@@ -11842,6 +12001,7 @@ begin
       LogWarn('CreateRDPShortcut: RDP file NOT FOUND after PS creation: ' + RDPPath);
 
     SignRdpFile(RDPPath);
+    RecordCreatedShortcut(RDPPath);
   end;
 
   LogDebug('CreateRDPShortcut: Cleaning up temporary files');
@@ -15100,6 +15260,7 @@ begin
   // Initialize UsersList
   UsersList := TStringList.Create;
   CreatedUsersList := TStringList.Create;
+  CreatedShortcutPaths := TStringList.Create;
   UserCreateFailures := TStringList.Create;
   UserCreateFailureShown := False;
   CurrentUserIndex := 0;
@@ -15217,6 +15378,39 @@ begin
   FinishedShortcutImage.Height := ScaleY(129);
   FinishedShortcutImage.Stretch := True;
   FinishedShortcutImage.Visible := False;
+
+  // Labels that make up the Finish-page closing sentence. The word "shortcut"
+  // gets its own label so it can be a real clickable link (a TLabel cannot host
+  // a link inside its own Caption). Captions, colours and positions are set on
+  // the Finish page, and the three labels stay hidden until then.
+  FinishedShortcutLead := TLabel.Create(WizardForm.FinishedLabel.Parent);
+  FinishedShortcutLead.Parent := WizardForm.FinishedLabel.Parent;
+  FinishedShortcutLead.Left := WizardForm.FinishedLabel.Left;
+  FinishedShortcutLead.Width := WizardForm.FinishedLabel.Width;
+  FinishedShortcutLead.AutoSize := False;
+  FinishedShortcutLead.WordWrap := True;
+  FinishedShortcutLead.Transparent := True;
+  FinishedShortcutLead.Font.Size := WizardForm.FinishedLabel.Font.Size;
+  FinishedShortcutLead.Visible := False;
+
+  FinishedShortcutLink := TLabel.Create(WizardForm.FinishedLabel.Parent);
+  FinishedShortcutLink.Parent := WizardForm.FinishedLabel.Parent;
+  FinishedShortcutLink.AutoSize := True;
+  FinishedShortcutLink.Caption := 'shortcut';
+  FinishedShortcutLink.Font.Size := WizardForm.FinishedLabel.Font.Size;
+  FinishedShortcutLink.Font.Style := [fsUnderline];
+  FinishedShortcutLink.Cursor := crHand;
+  FinishedShortcutLink.OnClick := @OnFinishShortcutLinkClick;
+  FinishedShortcutLink.Transparent := True;
+  FinishedShortcutLink.Visible := False;
+
+  FinishedShortcutTail := TLabel.Create(WizardForm.FinishedLabel.Parent);
+  FinishedShortcutTail.Parent := WizardForm.FinishedLabel.Parent;
+  FinishedShortcutTail.AutoSize := True;
+  FinishedShortcutTail.Caption := ' on your Desktop.';
+  FinishedShortcutTail.Font.Size := WizardForm.FinishedLabel.Font.Size;
+  FinishedShortcutTail.Transparent := True;
+  FinishedShortcutTail.Visible := False;
 end;
 
 // Caption for the shortcut "apply" step on the Installing page. The advanced
@@ -16954,6 +17148,7 @@ begin
         // CreateRDPUsers populates CreatedUsersList with verified accounts only and
         // records every failure (with its reason) in UserCreateFailures.
         CreatedUsersList.Clear;
+        CreatedShortcutPaths.Clear;
         UserCreateFailures.Clear;
         CreateRDPUsers;
         SetStepDone(StepCreateUsers, TXT_CreateUsers);
@@ -17172,6 +17367,8 @@ var
   RemovedCount: Integer;
   FailNames: string;
   ShowShortcutShot: Boolean;
+  FinishShortcutLinkWanted: Boolean;
+  FinishSentenceBottom: Integer;
   ImgW: Integer;
   ImgH: Integer;
   ImgLeft: Integer;
@@ -17740,6 +17937,12 @@ begin
     // Reset optional finish-page image controls by default.
     if Assigned(FinishedExampleImage) then FinishedExampleImage.Visible := False;
     if Assigned(FinishedShortcutImage) then FinishedShortcutImage.Visible := False;
+    // The "shortcut" link sentence is rebuilt below and only shown when this run
+    // created at least one shortcut.
+    if Assigned(FinishedShortcutLead) then FinishedShortcutLead.Visible := False;
+    if Assigned(FinishedShortcutLink) then FinishedShortcutLink.Visible := False;
+    if Assigned(FinishedShortcutTail) then FinishedShortcutTail.Visible := False;
+    FinishShortcutLinkWanted := False;
     // Restore the full text width in case a previous visit narrowed it to make
     // room for the desktop-shortcut screenshot.
     if Assigned(FinishedText) then FinishedText.Width := WizardForm.FinishedLabel.Width;
@@ -17961,9 +18164,11 @@ begin
         end
         else
         begin
-          // Encourage using shortcuts if any were created
+          // Encourage using shortcuts if any were created. The closing sentence
+          // is not appended here: it carries the clickable "shortcut" link, so it
+          // is built from dedicated labels further down the Finish-page code.
           if (CreatedUsersList.Count + ShortcutsList.Count) > 0 then
-            CompletionText := CompletionText + 'You can now open RDP connections using the shortcuts created on your Desktop.';
+            FinishShortcutLinkWanted := True;
         end;
       end;
     end;
@@ -18021,6 +18226,54 @@ begin
       WriteInstallerLog('CurPageChanged: ERROR - FinishedText control is NOT assigned!');
     end;
 
+    // Closing sentence: "You can now open RDP connections using the [shortcut]
+    // on your Desktop." The middle label is the link, which reveals the first
+    // shortcut created by this run in Explorer with the file selected - exactly
+    // what the footer's "Show Install Log" link does for the install log. The
+    // lead-in wraps on its own line and the link plus its tail sit on the next
+    // line so the layout never depends on measuring wrapped text.
+    FinishSentenceBottom := FinishedText.Top + FinishedText.Height;
+    if FinishShortcutLinkWanted and Assigned(FinishedShortcutLead) and
+       Assigned(FinishedShortcutLink) and Assigned(FinishedShortcutTail) then
+    begin
+      if IsDarkColor(WizardForm.Color) then
+      begin
+        FinishedShortcutLead.Font.Color := clWhite;
+        FinishedShortcutTail.Font.Color := clWhite;
+        FinishedShortcutLink.Font.Color := RGBToColor(135, 206, 250);
+      end
+      else
+      begin
+        FinishedShortcutLead.Font.Color := clBlack;
+        FinishedShortcutTail.Font.Color := clBlack;
+        FinishedShortcutLink.Font.Color := clBlue;
+      end;
+
+      FinishedShortcutLead.Left := FinishedText.Left;
+      FinishedShortcutLead.Width := WizardForm.FinishedLabel.Width;
+      FinishedShortcutLead.Top := FinishSentenceBottom + ScaleY(4);
+      FinishedShortcutLead.Caption := 'You can now open RDP connections using the';
+      FinishedShortcutLead.AutoSize := True;
+      FinishedShortcutLead.Update;
+
+      FinishedShortcutLink.Caption := 'shortcut';
+      FinishedShortcutLink.Left := FinishedShortcutLead.Left;
+      FinishedShortcutLink.Top := FinishedShortcutLead.Top + FinishedShortcutLead.Height;
+      FinishedShortcutLink.Update;
+
+      FinishedShortcutTail.Caption := ' on your Desktop.';
+      FinishedShortcutTail.Left := FinishedShortcutLink.Left + FinishedShortcutLink.Width;
+      FinishedShortcutTail.Top := FinishedShortcutLink.Top;
+      FinishedShortcutTail.Update;
+
+      FinishedShortcutLead.Visible := True;
+      FinishedShortcutLink.Visible := True;
+      FinishedShortcutTail.Visible := True;
+      FinishSentenceBottom := FinishedShortcutTail.Top + FinishedShortcutTail.Height;
+      WriteInstallerLog('CurPageChanged: Finish page shortcut link shown (target: ' +
+        ResolveFirstCreatedShortcutPath + ')');
+    end;
+
     // Show a screenshot of the Desktop shortcut whenever this run created one
     // (new users with shortcuts, or shortcuts created for existing users), so
     // the user immediately knows what to look for on the Desktop.
@@ -18039,7 +18292,9 @@ begin
         FinishedShortcutImage.Width := ImgW;
         FinishedShortcutImage.Height := ImgH;
         ImgLeft := FinishedText.Left + WizardForm.FinishedLabel.Width - ImgW;
-        ImgTop := FinishedText.Top + FinishedText.Height + ScaleY(10);
+        // Positioned below the closing sentence (which may carry the link) so the
+        // screenshot never covers it.
+        ImgTop := FinishSentenceBottom + ScaleY(10);
         if ImgTop + ImgH <= FinishedText.Parent.Height - ScaleY(8) then
         begin
           // Room below the summary: keep the full text width and simply drop the
@@ -18056,6 +18311,17 @@ begin
           FinishedText.Width := WizardForm.FinishedLabel.Width - ImgW - ScaleX(16);
           FinishedText.AutoSize := True;
           FinishedText.Update;
+          // Narrow the closing sentence to the same text column so neither the
+          // lead-in text nor the link can slide underneath the screenshot.
+          if Assigned(FinishedShortcutLead) and FinishedShortcutLead.Visible and
+             Assigned(FinishedShortcutLink) and Assigned(FinishedShortcutTail) then
+          begin
+            FinishedShortcutLead.Width := FinishedText.Width;
+            FinishedShortcutLead.Update;
+            FinishedShortcutLink.Top := FinishedShortcutLead.Top + FinishedShortcutLead.Height;
+            FinishedShortcutTail.Top := FinishedShortcutLink.Top;
+            FinishedShortcutTail.Left := FinishedShortcutLink.Left + FinishedShortcutLink.Width;
+          end;
         end;
         FinishedShortcutImage.Visible := True;
         WriteInstallerLog('CurPageChanged: Showing desktop shortcut screenshot on the Finish page (' +
