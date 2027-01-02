@@ -69,6 +69,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 RestartApplications=yes
 CloseApplicationsFilter=*.exe,*.chm
+CloseApplicationsFilterExcludes=Coordinator.exe
 WizardStyle=modern dark
 SetupIconFile="assets\RDPWrapKitIcon.ico"
 WizardBackImageFile="assets\RDPWrapInstallerBG.bmp"
@@ -16377,6 +16378,8 @@ begin
     AddMoreRadio.Checked := False;
   end;
 end;
+
+#include "scripts\CoordinatorSetup.iss"
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
