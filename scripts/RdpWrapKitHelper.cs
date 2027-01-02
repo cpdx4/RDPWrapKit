@@ -17,11 +17,32 @@
 //                                elevated installer's account is undecryptable
 //                                for the interactive user who launches the
 //                                shortcut)
-//   --grant-rdp-right <user>     grant SeRemoteInteractiveLogonRight and clear
-//                                SeDenyRemoteInteractiveLogonRight for <user>
+//   --grant-rdp-right <name|SID> [--kind user|group]
+//                                grant SeRemoteInteractiveLogonRight and clear
+//                                SeDenyRemoteInteractiveLogonRight for the target
 //                                (fixes "The connection was denied because the
 //                                user account is not authorized for remote
-//                                login", ERROR_LOGON_NOT_GRANTED / 1327)
+//                                login", ERROR_LOGON_NOT_GRANTED / 1327). Works
+//                                for a GROUP as well: Windows Home has no
+//                                "Remote Desktop Users" group and the built-in
+//                                alias SID S-1-5-32-555 cannot be created there,
+//                                so the installer creates its own group and hangs
+//                                the right on THAT group's machine-local SID.
+//   --remove-rdp-right <name|SID>
+//                                take SeRemoteInteractiveLogonRight and its Deny
+//                                twin back off the target (uninstall / rollback)
+//   --grant-rdp-listener <SID> [--remove]
+//                                add (or remove) an ACE for the SID on the
+//                                RDP-Tcp listener's security descriptor. Needed
+//                                because the listener refuses principals its own
+//                                descriptor does not name, whatever the LSA user
+//                                rights say. TermService must be restarted.
+//   --rdp-right-holders          list every SID that currently holds
+//                                SeRemoteInteractiveLogonRight, resolved to names,
+//                                so an install log proves who may connect
+//   --resolve-sid <name>         resolve an account or group name to its SID
+//                                (the group created by name on Home has a
+//                                machine-local SID, not a S-1-5-32-* alias)
 //   --osinfo [out-file]          friendly Windows product name + build + the OS
 //                                install language (registry + kernel32, no shell
 //                                out); key=value lines on stdout, or in the file
@@ -127,6 +148,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
@@ -528,22 +550,32 @@ namespace RdpWrapKit
         }
 
         // ---- SeRemoteInteractiveLogonRight management (--grant-rdp-right) ------
-        // Invoked as:  RdpWrapKitHelper.exe --grant-rdp-right <user>
+        // Invoked as:  RdpWrapKitHelper.exe --grant-rdp-right <name|SID> [--kind user|group]
         //
         // Grants SeRemoteInteractiveLogonRight and removes
-        // SeDenyRemoteInteractiveLogonRight for the account. LSA right changes
+        // SeDenyRemoteInteractiveLogonRight for the target. LSA right changes
         // take effect for NEW logons without a service restart. The caller must
         // be elevated (the installer always is).
+        //
+        // THE TARGET MAY BE A GROUP, and that is the whole point: Windows Home
+        // ships without the built-in "Remote Desktop Users" group, and the
+        // well-known alias SID S-1-5-32-555 cannot be created by any supported
+        // API (net localgroup / New-LocalGroup allocate a machine-local
+        // S-1-5-21-... SID instead). The installer therefore creates its own
+        // group on Home and grants THIS right to that group's real SID - the
+        // right is what authorises a remote logon, the group is only the carrier.
+        //
         // Exit codes: 0 = granted, 1 = resolution/LSA failure, 99 = bad arguments.
-        private static int RunGrantRdpRight(string userName)
+        private static int RunGrantRdpRight(string userName, bool isGroup)
         {
             if (string.IsNullOrEmpty(userName))
             {
-                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: --grant-rdp-right requires a user name");
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: --grant-rdp-right requires an account or group name (or SID)");
                 return 99;
             }
 
-            byte[] sid = LookupSidBytes(userName);
+            string resolvedSidText;
+            byte[] sid = ResolveTargetSid(userName, out resolvedSidText);
             if (sid == null)
             {
                 Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: could not resolve the SID of '" +
@@ -551,9 +583,14 @@ namespace RdpWrapKit
                 return 1;
             }
 
+            // The marker suffix follows the kind so a log line can never be read
+            // as "the right was granted to a user" when it was granted to a group.
+            string kindLabel = isGroup ? "GROUP" : "USER";
+
             // DIAGNOSTIC: the resolved SID in SDDL form plus its raw bytes, so a
             // field log can prove which account the LSA call targeted.
-            Console.WriteLine("DIAG|SID=" + new SecurityIdentifier(sid, 0).Value +
+            Console.WriteLine("DIAG|TARGET=" + userName + "|KIND=" + (isGroup ? "group" : "user"));
+            Console.WriteLine("DIAG|SID=" + resolvedSidText +
                 "|BYTES=" + BitConverter.ToString(sid).Replace("-", ""));
 
             IntPtr policyHandle = IntPtr.Zero;
@@ -564,21 +601,7 @@ namespace RdpWrapKit
             IntPtr denyDataPtr = IntPtr.Zero;
             try
             {
-                LSA_OBJECT_ATTRIBUTES attrs = new LSA_OBJECT_ATTRIBUTES();
-                attrs.Length = (uint)Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES));
-                // POLICY_VIEW_LOCAL_INFORMATION | POLICY_LOOKUP_NAMES |
-                // POLICY_CREATE_ACCOUNT | POLICY_SET_VALUE - the documented mask
-                // for reading and writing account rights. (The earlier 0x200 was
-                // POLICY_SERVER_ADMIN, which the LSA rejects for this use with
-                // Access Denied on non-DC systems.)
-                const uint POLICY_VIEW_LOCAL_INFORMATION = 0x00000001;
-                const uint POLICY_LOOKUP_NAMES = 0x00000800;
-                const uint POLICY_CREATE_ACCOUNT = 0x00000004;
-                const uint POLICY_SET_VALUE = 0x00000010;
-                uint accessMask = POLICY_VIEW_LOCAL_INFORMATION | POLICY_LOOKUP_NAMES |
-                    POLICY_CREATE_ACCOUNT | POLICY_SET_VALUE;
-                Console.WriteLine("DIAG|LSA_OPENPOLICY|ACCESS_MASK=0x" + accessMask.ToString("X8"));
-                int status = LsaOpenPolicy(IntPtr.Zero, ref attrs, accessMask, out policyHandle);
+                int status = OpenAccountRightsPolicy(out policyHandle);
                 if (status != 0)
                 {
                     Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: LsaOpenPolicy failed (NTSTATUS=0x" +
@@ -621,7 +644,7 @@ namespace RdpWrapKit
                     "|WIN32=" + LsaNtStatusToWinError(removeStatus));
                 if (removeStatus == 0)
                 {
-                    Console.WriteLine("RDP_RIGHT|DENY_REMOVED|USER=" + userName);
+                    Console.WriteLine("RDP_RIGHT|DENY_REMOVED|" + kindLabel + "=" + userName);
                 }
                 else
                 {
@@ -694,9 +717,8 @@ namespace RdpWrapKit
                 // present, which turns the GRANTED line into a verified claim.
                 bool verified = DumpAccountRights(policyHandle, sidPtr, "AFTER");
 
-                Console.WriteLine(verified
-                    ? "RDP_RIGHT|GRANTED|VERIFIED|USER=" + userName
-                    : "RDP_RIGHT|GRANTED|UNVERIFIED|USER=" + userName);
+                Console.WriteLine("RDP_RIGHT|GRANTED|" + (verified ? "VERIFIED" : "UNVERIFIED") +
+                    "|" + kindLabel + "=" + userName + "|SID=" + resolvedSidText);
                 return 0;
             }
             catch (Exception ex)
@@ -825,6 +847,491 @@ namespace RdpWrapKit
                 Marshal.WriteInt64(arrayPtr, 8, dataPtr.ToInt64());           // Buffer (x64)
             else
                 Marshal.WriteInt32(arrayPtr, 8, dataPtr.ToInt32());           // Buffer (x86)
+        }
+
+        // ---- Shared helpers for the remote-interactive right verbs -----------
+        // Every verb below accepts EITHER an account name (resolved through
+        // LookupAccountName, which also finds groups and aliases) or an SDDL SID
+        // string. SIDs matter here because the authorisation group the installer
+        // creates on Windows Home is a machine-local group: only its SID
+        // identifies it unambiguously, and the well-known S-1-5-32-555 alias
+        // cannot be created at all on an edition that ships without it.
+        private static bool LooksLikeSidString(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length < 5)
+                return false;
+            if (!value.StartsWith("S-", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return char.IsDigit(value[2]);
+        }
+
+        // Resolves a name or a SID string to raw SID bytes, and reports the SDDL
+        // form of whatever it resolved. Returns null when the target does not
+        // exist (a missing group is the normal case on Windows Home).
+        private static byte[] ResolveTargetSid(string target, out string sidString)
+        {
+            sidString = "";
+            if (string.IsNullOrEmpty(target))
+                return null;
+
+            if (LooksLikeSidString(target))
+            {
+                try
+                {
+                    SecurityIdentifier parsed = new SecurityIdentifier(target);
+                    byte[] form = new byte[parsed.BinaryLength];
+                    parsed.GetBinaryForm(form, 0);
+                    sidString = parsed.Value;
+                    return form;
+                }
+                catch (Exception)
+                {
+                    return null;
+                }
+            }
+
+            byte[] found = LookupSidBytes(target);
+            if (found == null)
+                return null;
+            try
+            {
+                sidString = new SecurityIdentifier(found, 0).Value;
+            }
+            catch (Exception)
+            {
+                sidString = "";
+            }
+            return found;
+        }
+
+        // Opens the local LSA policy with the mask the account-rights APIs need:
+        // POLICY_VIEW_LOCAL_INFORMATION | POLICY_LOOKUP_NAMES |
+        // POLICY_CREATE_ACCOUNT | POLICY_SET_VALUE. (0x200 is POLICY_SERVER_ADMIN
+        // and is rejected with Access Denied on non-DC systems - it must not be
+        // substituted here.) Prints the mask so the field log records what was
+        // actually requested, then returns the NTSTATUS.
+        //
+        // forWrite=false drops the two write bits: POLICY_CREATE_ACCOUNT and
+        // POLICY_SET_VALUE make LsaOpenPolicy fail with ERROR_ACCESS_DENIED (5)
+        // for a caller that is not elevated, which is why the read-only verb
+        // (--rdp-right-holders) asks for the read mask only and can then run in a
+        // normal user session as a diagnostic.
+        private static int OpenAccountRightsPolicy(out IntPtr policyHandle)
+        {
+            return OpenAccountRightsPolicy(out policyHandle, true);
+        }
+
+        private static int OpenAccountRightsPolicy(out IntPtr policyHandle, bool forWrite)
+        {
+            policyHandle = IntPtr.Zero;
+            LSA_OBJECT_ATTRIBUTES attrs = new LSA_OBJECT_ATTRIBUTES();
+            attrs.Length = (uint)Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES));
+            const uint POLICY_VIEW_LOCAL_INFORMATION = 0x00000001;
+            const uint POLICY_LOOKUP_NAMES = 0x00000800;
+            const uint POLICY_CREATE_ACCOUNT = 0x00000004;
+            const uint POLICY_SET_VALUE = 0x00000010;
+            uint accessMask = POLICY_VIEW_LOCAL_INFORMATION | POLICY_LOOKUP_NAMES;
+            if (forWrite)
+                accessMask = accessMask | POLICY_CREATE_ACCOUNT | POLICY_SET_VALUE;
+            Console.WriteLine("DIAG|LSA_OPENPOLICY|ACCESS_MASK=0x" + accessMask.ToString("X8") +
+                "|WRITE=" + (forWrite ? "1" : "0"));
+            return LsaOpenPolicy(IntPtr.Zero, ref attrs, accessMask, out policyHandle);
+        }
+
+        // ---- --remove-rdp-right <name|SID> ----------------------------------
+        // Takes SeRemoteInteractiveLogonRight (and its Deny twin) back off an
+        // account or group. Used by the uninstall to undo what --grant-rdp-right
+        // did to the authorisation group this installer created on Windows Home,
+        // and by rollback paths. Removing a right that was never held is not an
+        // error: the verification pass at the end is the authority.
+        // Exit codes: 0 = no longer held, 1 = resolution/LSA failure, 99 = bad args.
+        private static int RunRemoveRdpRight(string target)
+        {
+            if (string.IsNullOrEmpty(target))
+            {
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: --remove-rdp-right requires an account or group name (or SID)");
+                return 99;
+            }
+
+            string sidText;
+            byte[] sid = ResolveTargetSid(target, out sidText);
+            if (sid == null)
+            {
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: could not resolve the SID of '" + target + "'");
+                return 1;
+            }
+            Console.WriteLine("DIAG|REMOVE_TARGET=" + target + "|SID=" + sidText);
+
+            IntPtr policyHandle = IntPtr.Zero;
+            IntPtr sidPtr = IntPtr.Zero;
+            IntPtr allowArrayPtr = IntPtr.Zero;
+            IntPtr allowDataPtr = IntPtr.Zero;
+            IntPtr denyArrayPtr = IntPtr.Zero;
+            IntPtr denyDataPtr = IntPtr.Zero;
+            try
+            {
+                int openStatus = OpenAccountRightsPolicy(out policyHandle);
+                if (openStatus != 0)
+                {
+                    Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: LsaOpenPolicy failed (NTSTATUS=0x" +
+                        openStatus.ToString("X8") + ", Win32 error " + LsaNtStatusToWinError(openStatus) + ")");
+                    return 1;
+                }
+
+                sidPtr = Marshal.AllocHGlobal(sid.Length);
+                Marshal.Copy(sid, 0, sidPtr, sid.Length);
+
+                BuildRightArrayUnmanaged(RIGHT_REMOTE_INTERACTIVE, out allowArrayPtr, out allowDataPtr);
+                BuildRightArrayUnmanaged(RIGHT_DENY_REMOTE_INTERACTIVE, out denyArrayPtr, out denyDataPtr);
+
+                DumpAccountRights(policyHandle, sidPtr, "BEFORE_REMOVE");
+
+                int allowStatus = LsaRemoveAccountRights(policyHandle, sidPtr, false, allowArrayPtr, 1);
+                int denyStatus = LsaRemoveAccountRights(policyHandle, sidPtr, false, denyArrayPtr, 1);
+                Console.WriteLine("DIAG|LSA_REMOVE_ALLOW|NTSTATUS=0x" + allowStatus.ToString("X8") +
+                    "|WIN32=" + LsaNtStatusToWinError(allowStatus));
+                Console.WriteLine("DIAG|LSA_REMOVE_DENY|NTSTATUS=0x" + denyStatus.ToString("X8") +
+                    "|WIN32=" + LsaNtStatusToWinError(denyStatus));
+
+                bool stillHolds = DumpAccountRights(policyHandle, sidPtr, "AFTER_REMOVE");
+                if (stillHolds)
+                {
+                    Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: SeRemoteInteractiveLogonRight is still held by '" +
+                        target + "' after removal");
+                    return 1;
+                }
+
+                Console.WriteLine("RDP_RIGHT|REMOVED|SID=" + sidText + "|TARGET=" + target);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: removing the remote logon right failed: " + ex.Message);
+                return 5;
+            }
+            finally
+            {
+                if (denyDataPtr != IntPtr.Zero) Marshal.FreeHGlobal(denyDataPtr);
+                if (denyArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(denyArrayPtr);
+                if (allowDataPtr != IntPtr.Zero) Marshal.FreeHGlobal(allowDataPtr);
+                if (allowArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(allowArrayPtr);
+                if (sidPtr != IntPtr.Zero) Marshal.FreeHGlobal(sidPtr);
+                if (policyHandle != IntPtr.Zero) LsaClose(policyHandle);
+            }
+        }
+
+        // ---- --grant-rdp-listener <SID> [--remove] --------------------------
+        // THE SECOND GATE. Authorising an account is not enough: the RDP-Tcp
+        // listener carries its own security descriptor (WinStation SD), and a
+        // connection from a principal that descriptor does not name is refused
+        // with the very same "The connection was denied because the user account
+        // is not authorized for remote login" message - while the LSA user rights
+        // look perfect (field log 20270101-192552: SeRemoteInteractiveLogonRight
+        // listed the account and its group, no Deny right existed, the account was
+        // in BUILTIN\Users, and the logon was still refused; adding it to the
+        // built-in "Remote Desktop Users" group made it connect at once).
+        //
+        // The built-in descriptor names Administrators and Remote Desktop Users.
+        // On an edition that HAS that group the installer simply uses it. On
+        // Windows Home the group does not exist, so the listener has to be told
+        // about the installer's own group by adding an ACE for that group's SID.
+        //
+        // The descriptor lives in HKLM\SYSTEM\CurrentControlSet\Control\Terminal
+        // Server\WinStations\RDP-Tcp\Security (REG_BINARY, self-relative). When the
+        // value is absent Windows uses its built-in default, so a fresh descriptor
+        // is seeded with the same three principals before the new ACE is added -
+        // Administrators, SYSTEM and Remote Desktop Users keep exactly the access
+        // they had.
+        //
+        // The listener reads the descriptor when it starts: TermService has to be
+        // restarted for the change to take effect.
+        private const string RDP_TCP_KEY = @"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp";
+        private const int WINSTATION_FULL_ACCESS = 0x000F01FF;
+
+        private static int RunGrantRdpListener(string sidTarget, bool remove, bool deleteValue)
+        {
+            if (string.IsNullOrEmpty(sidTarget))
+            {
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: --grant-rdp-listener requires a SID or group name");
+                return 99;
+            }
+
+            string sidText;
+            byte[] sidBytes = ResolveTargetSid(sidTarget, out sidText);
+            if (sidBytes == null)
+            {
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: could not resolve the SID of '" + sidTarget + "'");
+                return 1;
+            }
+
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(RDP_TCP_KEY, true))
+                {
+                    if (key == null)
+                    {
+                        Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: " + RDP_TCP_KEY + " is not readable/writable");
+                        return 1;
+                    }
+
+                    byte[] raw = key.GetValue("Security") as byte[];
+                    RawSecurityDescriptor sd;
+                    bool wasPresent = (raw != null && raw.Length > 0);
+                    if (wasPresent)
+                    {
+                        sd = new RawSecurityDescriptor(raw, 0);
+                        Console.WriteLine("DIAG|LISTENER_SD|SOURCE=registry");
+                        Console.WriteLine("DIAG|LISTENER_SD_BEFORE|SDDL=" + sd.GetSddlForm(AccessControlSections.All));
+                    }
+                    else
+                    {
+                        // Seed with the principals Windows' own default descriptor
+                        // names, so the change can only ever ADD access.
+                        sd = new RawSecurityDescriptor(
+                            "O:SYG:SYD:(A;;0x000f01ff;;;SY)(A;;0x000f01ff;;;BA)(A;;0x000f01ff;;;S-1-5-32-555)");
+                        Console.WriteLine("DIAG|LISTENER_SD|SOURCE=default");
+                    }
+
+                    RawAcl dacl = sd.DiscretionaryAcl;
+                    if (dacl == null)
+                    {
+                        dacl = new RawAcl(GenericAcl.AclRevision, 1);
+                        sd.DiscretionaryAcl = dacl;
+                    }
+
+                    // Drop any existing ACE for this SID first: removing and
+                    // re-adding makes the verb idempotent and lets --remove reuse
+                    // exactly the same matching logic.
+                    for (int i = dacl.Count - 1; i >= 0; i--)
+                    {
+                        CommonAce existing = dacl[i] as CommonAce;
+                        if (existing == null || existing.SecurityIdentifier == null)
+                            continue;
+                        if (string.Equals(existing.SecurityIdentifier.Value, sidText, StringComparison.OrdinalIgnoreCase))
+                            dacl.RemoveAce(i);
+                    }
+
+                    if (!remove)
+                    {
+                        dacl.InsertAce(dacl.Count, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+                            WINSTATION_FULL_ACCESS, new SecurityIdentifier(sidBytes, 0), false, null));
+                    }
+
+                    sd.DiscretionaryAcl = dacl;
+                    Console.WriteLine("DIAG|LISTENER_SD_AFTER|SDDL=" + sd.GetSddlForm(AccessControlSections.All));
+
+                    if (wasPresent)
+                    {
+                        byte[] outBytes = new byte[sd.BinaryLength];
+                        sd.GetBinaryForm(outBytes, 0);
+                        key.SetValue("Security", outBytes, RegistryValueKind.Binary);
+                        Console.WriteLine("RDP_LISTENER|" + (remove ? "ACE_REMOVED" : "ACE_SET") + "|SID=" + sidText);
+                    }
+                    else if (remove && deleteValue)
+                    {
+                        // The value did not exist before the installer added it:
+                        // deleting it restores Windows' own default descriptor.
+                        key.DeleteValue("Security", false);
+                        Console.WriteLine("RDP_LISTENER|VALUE_DELETED|SID=" + sidText);
+                    }
+                    else if (!remove)
+                    {
+                        byte[] outBytes = new byte[sd.BinaryLength];
+                        sd.GetBinaryForm(outBytes, 0);
+                        key.SetValue("Security", outBytes, RegistryValueKind.Binary);
+                        Console.WriteLine("RDP_LISTENER|ACE_SET|SID=" + sidText);
+                    }
+                    else
+                    {
+                        Console.WriteLine("RDP_LISTENER|NOTHING_TO_DO|SID=" + sidText);
+                    }
+
+                    Console.WriteLine("RDP_LISTENER|RESTART_REQUIRED");
+                    return 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: the RDP listener descriptor could not be updated: " + ex.Message);
+                return 5;
+            }
+        }
+
+        // ---- --rdp-right-holders -------------------------------------------
+        // One RDP_HOLDER line per SID that holds SeRemoteInteractiveLogonRight,
+        // with the SID resolved to a name when the LSA can translate it. This is
+        // how an install log PROVES who may connect: the installer's own group,
+        // the account, or an unexpectedly broad grantee such as Everyone.
+        // Exit codes: 0 = listed (even when the list is empty), 1 = LSA failure.
+        private static int RunRdpRightHolders(string rightName)
+        {
+            if (string.IsNullOrEmpty(rightName))
+                rightName = RIGHT_REMOTE_INTERACTIVE;
+            IntPtr policyHandle = IntPtr.Zero;
+            IntPtr rightArrayPtr = IntPtr.Zero;
+            IntPtr rightDataPtr = IntPtr.Zero;
+            IntPtr holders = IntPtr.Zero;
+            try
+            {
+                // Read-only mask: this verb only reports state, so it must work
+                // as a diagnostic even without elevation.
+                int openStatus = OpenAccountRightsPolicy(out policyHandle, false);
+                if (openStatus != 0)
+                {
+                    Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: LsaOpenPolicy failed (NTSTATUS=0x" +
+                        openStatus.ToString("X8") + ", Win32 error " + LsaNtStatusToWinError(openStatus) + ")");
+                    return 1;
+                }
+
+                BuildRightArrayUnmanaged(rightName, out rightArrayPtr, out rightDataPtr);
+
+                uint count;
+                int enumStatus = LsaEnumerateAccountsWithUserRight(policyHandle, rightArrayPtr, out holders, out count);
+                if (enumStatus != 0)
+                {
+                    int enumWin = LsaNtStatusToWinError(enumStatus);
+                    // ERROR_ACCESS_DENIED (5): the policy handle was readable but the
+                    // enumeration is not - never report that as "nobody holds it",
+                    // because the caller would then "prove" an authorisation that
+                    // was never actually checked.
+                    if (enumWin == 5)
+                    {
+                        Console.WriteLine("RDP_HOLDERS|ERROR=ACCESS_DENIED|RIGHT=" + rightName +
+                            "|NTSTATUS=0x" + enumStatus.ToString("X8") + "|WIN32=5|ELEVATION=REQUIRED");
+                        Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: --rdp-right-holders must run elevated (access denied)");
+                        return 1;
+                    }
+                    // Nobody holds the right: STATUS_NO_MORE_ENTRIES (0x8000001A)
+                    // or OBJECT_NAME_NOT_FOUND (0xC0000034 -> Win32 1317). This is
+                    // a legitimate answer, not a failure.
+                    Console.WriteLine("RDP_HOLDERS|RIGHT=" + rightName + "|COUNT=0|NTSTATUS=0x" +
+                        enumStatus.ToString("X8") + "|WIN32=" + enumWin);
+                    return 0;
+                }
+
+                Console.WriteLine("RDP_HOLDERS|RIGHT=" + rightName + "|COUNT=" + count);
+                int ptrSize = IntPtr.Size;
+                for (uint i = 0; i < count; i++)
+                {
+                    // The buffer is an array of PSID POINTERS; the SIDs themselves
+                    // live inside the same allocation, so they must never be freed
+                    // one by one.
+                    IntPtr sidEntry = ptrSize == 8
+                        ? new IntPtr(Marshal.ReadInt64(holders, (int)(i * (uint)ptrSize)))
+                        : new IntPtr(Marshal.ReadInt32(holders, (int)(i * (uint)ptrSize)));
+                    if (sidEntry == IntPtr.Zero)
+                        continue;
+
+                    string sidString;
+                    string accountName;
+                    try
+                    {
+                        byte subCount = Marshal.ReadByte(sidEntry, 1);
+                        int sidLength = 8 + subCount * 4;
+                        byte[] raw = new byte[sidLength];
+                        Marshal.Copy(sidEntry, raw, 0, sidLength);
+                        SecurityIdentifier si = new SecurityIdentifier(raw, 0);
+                        sidString = si.Value;
+                        try
+                        {
+                            accountName = si.Translate(typeof(NTAccount)).Value;
+                        }
+                        catch (Exception)
+                        {
+                            accountName = "UNRESOLVED";
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("RDP_HOLDER|SID=UNREADABLE|NAME=" + ex.GetType().Name);
+                        continue;
+                    }
+                    Console.WriteLine("RDP_HOLDER|SID=" + sidString + "|NAME=" + accountName);
+                }
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: listing the right holders failed: " + ex.Message);
+                return 5;
+            }
+            finally
+            {
+                if (holders != IntPtr.Zero) { try { LsaFreeMemory(holders); } catch { } }
+                if (rightDataPtr != IntPtr.Zero) Marshal.FreeHGlobal(rightDataPtr);
+                if (rightArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(rightArrayPtr);
+                if (policyHandle != IntPtr.Zero) LsaClose(policyHandle);
+            }
+        }
+
+        // ---- --resolve-sid <name> -------------------------------------------
+        // Resolves an account or group NAME to its SID and account type. The
+        // installer needs this because a group created by name on an edition
+        // without the built-in "Remote Desktop Users" picks up a machine-local
+        // SID, and the LSA right has to be granted to THAT SID - a right granted
+        // to the name alone can never resolve to the group.
+        // Exit codes: 0 = resolved, 1 = not found, 99 = bad arguments.
+        private static int RunResolveSid(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: --resolve-sid requires an account or group name");
+                return 99;
+            }
+
+            string sidText;
+            byte[] sid = ResolveTargetSid(name, out sidText);
+            if (sid == null)
+            {
+                Console.WriteLine("RESOLVE_SID|NAME=" + name + "|SID=|TYPE=none");
+                Console.Error.WriteLine(PROGRAM_NAME + ": ERROR: could not resolve '" + name + "' to a SID");
+                return 1;
+            }
+
+            string typeText = "other";
+            byte[] ignoredSid;
+            uint sidType;
+            if (TryLookupSid(name, out ignoredSid, out sidType))
+            {
+                switch (sidType)
+                {
+                    case 1: typeText = "user"; break;
+                    case 2: typeText = "group"; break;
+                    case 4: typeText = "alias"; break;
+                    case 5: typeText = "wellknown"; break;
+                    case 6: typeText = "deleted"; break;
+                    default: typeText = "type" + sidType.ToString(); break;
+                }
+            }
+
+            // EXISTS is the translation BACK from the SID to an account name.
+            // For the built-in "Remote Desktop Users" alias this is the only
+            // reliable existence test: on Windows Home the SID is unknown to the
+            // LSA and the translation throws, which is exactly the signal the
+            // installer needs before it decides to create its own group.
+            string accountName = "";
+            bool exists = false;
+            try
+            {
+                SecurityIdentifier si = new SecurityIdentifier(sid, 0);
+                try
+                {
+                    accountName = si.Translate(typeof(NTAccount)).Value;
+                    exists = true;
+                }
+                catch (Exception)
+                {
+                    exists = false;
+                }
+            }
+            catch (Exception)
+            {
+                exists = false;
+            }
+
+            Console.WriteLine("RESOLVE_SID|NAME=" + name + "|SID=" + sidText + "|TYPE=" + typeText +
+                "|EXISTS=" + (exists ? "1" : "0") + "|ACCOUNT=" + accountName);
+            return 0;
         }
 
         // ---- Publisher verification (--verify) ------------------------------
@@ -1087,6 +1594,14 @@ namespace RdpWrapKit
         [DllImport("advapi32.dll", SetLastError = true)]
         private static extern int LsaEnumerateAccountRights(IntPtr policyHandle, IntPtr accountSid,
             out IntPtr userRights, out uint countOfRights);
+
+        // The reverse question - WHO holds a right - which is what proves an RDP
+        // authorisation actually landed. The returned buffer is an array of PSID
+        // pointers and must be released with LsaFreeMemory (the SIDs live inside
+        // the same allocation, so they must not be freed individually).
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern int LsaEnumerateAccountsWithUserRight(IntPtr policyHandle,
+            IntPtr userRights, out IntPtr enumContext, out uint countReturned);
 
         [DllImport("advapi32.dll", SetLastError = true)]
         private static extern int LsaFreeMemory(IntPtr buffer);
@@ -1623,8 +2138,16 @@ namespace RdpWrapKit
             writer.WriteLine("      DPAPI-protect under <user>'s own master key (logon + impersonation).");
             writer.WriteLine("  " + PROGRAM_NAME + ".exe --protect-machine <ignored> <plain-file> <out-file>");
             writer.WriteLine("      DPAPI-protect with machine scope: any local account can decrypt.");
-            writer.WriteLine("  " + PROGRAM_NAME + ".exe --grant-rdp-right <user>");
-            writer.WriteLine("      Grant SeRemoteInteractiveLogonRight / clear the Deny twin for <user>.");
+            writer.WriteLine("  " + PROGRAM_NAME + ".exe --grant-rdp-right <name|SID> [--kind user|group]");
+            writer.WriteLine("      Grant SeRemoteInteractiveLogonRight / clear the Deny twin for the");
+            writer.WriteLine("      account OR GROUP, named by account name or SDDL SID.");
+            writer.WriteLine("  " + PROGRAM_NAME + ".exe --remove-rdp-right <name|SID>");
+            writer.WriteLine("      Take SeRemoteInteractiveLogonRight and its Deny twin back off it.");
+            writer.WriteLine("  " + PROGRAM_NAME + ".exe --rdp-right-holders [--deny] [--right <name>]");
+            writer.WriteLine("      List every SID that holds SeRemoteInteractiveLogonRight; with --deny");
+            writer.WriteLine("      SeDenyRemoteInteractiveLogonRight; with --right any account right.");
+            writer.WriteLine("  " + PROGRAM_NAME + ".exe --resolve-sid <name>");
+            writer.WriteLine("      Resolve an account or group name to its SID and account type.");
             writer.WriteLine("  " + PROGRAM_NAME + ".exe --osinfo [out-file]");
             writer.WriteLine("      Write the Windows product name, build and install language");
             writer.WriteLine("      as key=value lines (Caption, DisplayVersion, Build, UBR,");
@@ -1678,11 +2201,90 @@ namespace RdpWrapKit
                     return RunProtectSecretForUser(targetUser, plainPath2, encPath2, machineScope);
                 }
 
-                if (args.Length >= 1 && IsVerb(args[0], "--grant-rdp-right"))
+                if (args.Length >= 1 && IsVerb(args[0], "--grant-rdp-right", "--remove-rdp-right"))
                 {
-                    // --grant-rdp-right <user>
-                    string rightUser = args.Length >= 2 ? args[1].Trim('"') : "";
-                    return RunGrantRdpRight(rightUser);
+                    // --grant-rdp-right  <name|SID> [--kind user|group]
+                    // --remove-rdp-right <name|SID>
+                    bool removeVerb = IsVerb(args[0], "--remove-rdp-right");
+                    string rightTarget = args.Length >= 2 ? args[1].Trim('"') : "";
+                    bool groupKind = false;
+                    // --kind is optional and only changes how the target is
+                    // labelled in the output and on which group the "everyone"
+                    // Deny cleanup is skipped. Both spellings are accepted so the
+                    // installer can pass --kind group positionally or glued.
+                    for (int i = 2; i < args.Length; i++)
+                    {
+                        string opt = args[i] ?? "";
+                        if (string.Equals(opt, "--kind", StringComparison.OrdinalIgnoreCase) && (i + 1) < args.Length)
+                        {
+                            groupKind = string.Equals(args[i + 1].Trim('"'), "group", StringComparison.OrdinalIgnoreCase);
+                            i++;
+                        }
+                        else if (string.Equals(opt, "--kind=group", StringComparison.OrdinalIgnoreCase))
+                            groupKind = true;
+                        else if (string.Equals(opt, "--kind=user", StringComparison.OrdinalIgnoreCase))
+                            groupKind = false;
+                    }
+                    return removeVerb ? RunRemoveRdpRight(rightTarget) : RunGrantRdpRight(rightTarget, groupKind);
+                }
+
+                if (args.Length >= 1 && IsVerb(args[0], "--grant-rdp-listener"))
+                {
+                    // --grant-rdp-listener <SID|name> [--remove] [--delete-value]
+                    bool removeListenerAce = false;
+                    bool deleteListenerValue = false;
+                    for (int i = 2; i < args.Length; i++)
+                    {
+                        if (string.Equals(args[i], "--remove", StringComparison.OrdinalIgnoreCase))
+                            removeListenerAce = true;
+                        else if (string.Equals(args[i], "--delete-value", StringComparison.OrdinalIgnoreCase))
+                            deleteListenerValue = true;
+                    }
+                    return RunGrantRdpListener(args.Length >= 2 ? args[1].Trim('"') : "",
+                        removeListenerAce, deleteListenerValue);
+                }
+
+                if (args.Length >= 1 && IsVerb(args[0], "--rdp-right-holders"))
+                {
+                    // --rdp-right-holders [--deny] [--right <name>]
+                    //   default: who may connect  (SeRemoteInteractiveLogonRight)
+                    //   --deny : who is REFUSED    (SeDenyRemoteInteractiveLogonRight)
+                    //   --right: any account right by name (for example
+                    //            SeInteractiveLogonRight - "Allow log on locally",
+                    //            which a NEW remote session also needs: the session it
+                    //            creates is an interactive logon)
+                    // The Deny list cannot be inferred from anything else: a Deny entry
+                    // on a group every local account belongs to (for example
+                    // NT AUTHORITY\Local account, S-1-5-113, which hardened baselines
+                    // set) rejects the session no matter which Allow entries exist.
+                    bool denyList = false;
+                    string rightName = RIGHT_REMOTE_INTERACTIVE;
+                    for (int i = 1; i < args.Length; i++)
+                    {
+                        if (string.Equals(args[i], "--deny", StringComparison.OrdinalIgnoreCase))
+                        {
+                            denyList = true;
+                        }
+                        else if (string.Equals(args[i], "--right", StringComparison.OrdinalIgnoreCase) && (i + 1) < args.Length)
+                        {
+                            rightName = args[i + 1].Trim('"');
+                            i++;
+                        }
+                        else if (args[i].StartsWith("--right=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            rightName = args[i].Substring("--right=".Length).Trim('"');
+                        }
+                    }
+                    if (denyList)
+                        rightName = RIGHT_DENY_REMOTE_INTERACTIVE;
+                    return RunRdpRightHolders(rightName);
+                }
+
+                if (args.Length >= 1 && IsVerb(args[0], "--resolve-sid"))
+                {
+                    // --resolve-sid <name>
+                    string sidTarget = args.Length >= 2 ? args[1].Trim('"') : "";
+                    return RunResolveSid(sidTarget);
                 }
 
                 if (args.Length >= 1 && string.Equals(args[0], "--verify", StringComparison.OrdinalIgnoreCase))

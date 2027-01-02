@@ -95,3 +95,26 @@ Install [Inno Setup](https://github.com/jrsoftware/issrc/releases) and download 
 Open `RDPWrapKit.iss` in the Inno Setup Compiler, then press `F9` or use the Compile button.
 
 > The generated installer will appear in the `output/` folder.
+
+---
+
+## Testing switches
+
+The installer accepts one testing parameter:
+
+```
+RDPWrapKit-Setup.exe /SimulateHomeEdition=Yes
+```
+
+It makes a Pro/Enterprise machine take the **Windows Home** paths, which is the only way to
+exercise the Home RDP authorisation without a Home VM: the edition answers "Home", and the
+built-in `Remote Desktop Users` group (`S-1-5-32-555`) is treated as absent, so the installer
+creates its own `RDPWrapKit RDP Users` group, grants the Remote Desktop logon right to that
+group's own SID, and adds the group to the RDP-Tcp listener's security descriptor so the
+listener itself admits it (TermService is restarted for that). `=1` and `=true` are accepted too.
+
+What it does **not** do: nothing on the machine is faked. The real edition, the real built-in
+group and the real policy are untouched — the installer merely stops using the built-in group
+for the accounts it authorises, and the Home-only system files (the UmWrap/EndpWrap redirection
+DLLs) stay tied to the real edition so a Pro machine never receives them. Every log line
+affected is prefixed `SIMULATION:`.

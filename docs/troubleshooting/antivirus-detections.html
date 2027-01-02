@@ -101,8 +101,8 @@
               <span class="step-number">04</span>
               <div class="step-content">
                 <h3>Creating a local account, only if you ask</h3>
-                <p>The optional shortcut feature needs a Windows account to sign in with, so the installer creates one and gives it permission to connect. On Windows Home, the Administrators group is the only thing that grants that permission.</p>
-                <p class="step-note">This only runs when you turn the feature on, the name and password are yours to choose, and an account that fails to finish is disabled so it cannot be signed into.</p>
+                <p>The optional shortcut feature needs a Windows account to sign in with, so the installer creates one and gives it permission to connect. That permission is the Remote Desktop logon right: on Pro it comes from the built-in Remote Desktop Users group, and on Home the installer creates its own <code>RDPWrapKit RDP Users</code> group and grants the right to it, because Home has no Remote Desktop Users group at all.</p>
+                <p class="step-note">The account is a standard user. It is only added to Administrators if you tick "Make this account an Administrator" on the account page, which is off by default. This only runs when you turn the feature on, the name and password are yours to choose, and an account that fails to finish is disabled so it cannot be signed into.</p>
               </div>
             </li>
             <li>

@@ -138,7 +138,21 @@ procedure UnSignRdpFile(const RdpPath: string); forward;
 procedure UpdateShortcutPageDisplay; forward;
 function IsValidPassword(const Password: string): String; forward;
 procedure OpenTermWrap(Sender: TObject); forward;
-procedure GrantRdpLogonRight(const UserName: string); forward;
+function GrantRdpLogonRight(const UserName: string): Boolean; forward;
+function EnsureRdpAuthorisationGroup: Boolean; forward;
+function GrantRdpRightToSid(const Target, TargetDesc: string; const IsGroup: Boolean): Boolean; forward;
+function HelperResolveSid(const Name: string; var SidOut, TypeOut, AccountOut: string;
+  var ExistsOut: Boolean): Boolean; forward;
+function RdpRightHeldBySid(const SidText: string; var HoldersText: string): Boolean; forward;
+function PipeFieldValue(const Line, Key: string): string; forward;
+procedure LogRdpAuthorisationSnapshot; forward;
+procedure RemoveRdpAuthorisationGroup; forward;
+procedure AuthoriseExistingAccount(const UserName: string); forward;
+procedure EnsureInteractiveLogonGroup(const UserName: string); forward;
+function GrantRdpListenerAccess(const GroupSid, GroupName: string): Boolean; forward;
+function FindOutputLine(const Text, Prefix: string): string; forward;
+function RunHelperCapture(const Params, Tag: string; var ExitCodeOut: Integer): string; forward;
+procedure RecordRdpAuthGroupChange; forward;
 function ValidateLocalCredential(const UserName, Password: string): Boolean; forward;
 procedure OpenBSGH(Sender: TObject); forward;
 procedure OpenBSSGrinders(Sender: TObject); forward;
@@ -250,6 +264,12 @@ var
   InstallLogPath: string;
   AddMoreRadio: TRadioButton;
   DoneRadio: TRadioButton;
+  // "Make this account an Administrator" - deliberately UNCHECKED by default.
+  // Administrators membership is not needed to connect: the account is
+  // authorised by SeRemoteInteractiveLogonRight, granted to the RDP
+  // authorisation group (see EnsureRdpAuthorisationGroup). This box only exists
+  // for the users who really do want the account to control the whole PC.
+  AdminCheckBox: TCheckBox;
   // New welcome/options controls
   rbInstall: TRadioButton;
   rbEditSystemwideSettings: TRadioButton;
@@ -551,6 +571,25 @@ var
   RDPGroupNameOnly: Boolean;
   RDPGroupNameOnlySid: string;       // The machine-local SID of that name-only group
   // ---------------------------------------------------------------------------
+  // RDP AUTHORISATION GROUP (see GROUP_RDP_AUTH)
+  // ---------------------------------------------------------------------------
+  // The group that carries SeRemoteInteractiveLogonRight on this machine. On an
+  // edition with the built-in "Remote Desktop Users" group that group is used and
+  // nothing changes; on Windows Home the installer creates GROUP_RDP_AUTH and
+  // grants the right to the SID that group actually owns. Membership is what
+  // authorises a remote logon, so an account no longer needs Administrators.
+  RdpAuthGroupName: string;         // resolved name of the carrier group
+  RdpAuthGroupSid: string;          // its real SID (S-1-5-32-555 or S-1-5-21-...)
+  RdpAuthGroupIsBuiltIn: Boolean;   // True when it is the built-in alias group
+  RdpAuthGroupCreatedByUs: Boolean; // True when THIS installer created the group
+  RdpAuthGroupResolved: Boolean;    // True once EnsureRdpAuthorisationGroup ran
+  GroupUsersName: string;          // localized BUILTIN\Users name (interactive logon)
+  // The RDP-Tcp listener security descriptor work (Home path only): whether this
+  // run added an ACE for the authorisation group and whether it also had to
+  // create the descriptor's Security value (which the uninstall then deletes).
+  RdpListenerAceAdded: Boolean;
+  RdpListenerValueCreated: Boolean;
+  // ---------------------------------------------------------------------------
   // WINDOWS EDITION CLASSIFICATION (Home vs Pro and above)
   // ---------------------------------------------------------------------------
   // Resolved once per run from EditionID and cached here, so every Home-only step
@@ -559,8 +598,16 @@ var
   // Desktop Users group and the Remote Desktop firewall rule - which is exactly
   // what the Home extras below add back.
   WindowsEditionID: string;        // raw EditionID, e.g. 'Core' or 'Professional'
-  WindowsEditionIsHome: Boolean;   // True on the Home family (EditionID 'Core*')
+  WindowsEditionIsHome: Boolean;   // True on the Home family (EditionID 'Core*'), or simulated
+  WindowsEditionIsRealHome: Boolean; // The REAL answer, ignoring /SimulateHomeEdition
   WindowsEditionResolved: Boolean; // False until the first IsHomeEdition call
+  // /SimulateHomeEdition=Yes - TESTING SWITCH. Makes this run take every Home
+  // path on a Pro/Enterprise machine, including "the built-in Remote Desktop
+  // Users group does not exist", so the RDPWrapKit RDP Users authorisation path
+  // can be exercised without a Home VM. It only changes this installer's own
+  // decisions; nothing on the machine is faked or hidden.
+  SimulateHomeEdition: Boolean;
+  SimulateHomeEditionResolved: Boolean;
   // True once UmWrap.dll has been written as UmRdpService's ServiceDll. UmRdpService
   // is stopped together with TermService at the start of an install, so it has to be
   // started again afterwards or the freshly written UmWrap hook is never loaded.
@@ -752,6 +799,15 @@ const
   CHG_SUBJECT = 'Subject';
   CHG_THUMBPRINT = 'Thumbprint';
   CHG_CREATED_BY_INSTALLER = 'CreatedByInstaller';
+  // [Users.RdpAuthorisationGroup]: the local group this installer created on an
+  // edition that has no built-in "Remote Desktop Users" group (see GROUP_RDP_AUTH).
+  // Recorded so the uninstall can take the logon right off its SID and delete the
+  // group - and so a later run can tell an installer-created group apart from one
+  // that was already there, which must never be deleted.
+  CHG_SECTION_RDP_AUTH_GROUP = 'Users.RdpAuthorisationGroup';
+  CHG_RDPAUTH_GROUP = 'GroupName';
+  CHG_RDPAUTH_SID = 'GroupSid';
+  CHG_RDPAUTH_CREATED = 'CreatedByInstaller';
   CHG_ADDED_TO_TRUSTED_ROOT = 'AddedToTrustedRoot';
   CHG_TRUSTED_BEFORE = 'TrustedCertThumbprintsBefore';
   CHG_TRUSTED_AFTER = 'TrustedCertThumbprintsAfter';
@@ -788,12 +844,39 @@ const
   // User groups
   GROUP_ADMINISTRATORS = 'Administrators';
   GROUP_RDP_USERS = 'Remote Desktop Users';
+  // Product-owned RDP authorisation group, used ONLY on an edition that has no
+  // built-in "Remote Desktop Users" group (every Windows Home build). The name
+  // is deliberately product-owned and ASCII: the built-in name must stay free so
+  // an in-place upgrade to Pro can create the real built-in group without a name
+  // collision, and an ASCII name needs no per-locale lookup.
+  // What authorises the logon is SeRemoteInteractiveLogonRight granted to THIS
+  // group's own SID - a group created by name receives a machine-local SID
+  // (S-1-5-21-...), never the built-in alias S-1-5-32-555.
+  GROUP_RDP_AUTH = 'RDPWrapKit RDP Users';
+  GROUP_RDP_AUTH_COMMENT = 'RDPWrapKit: may connect through Remote Desktop';
+  // BUILTIN\Users, by name (the SID is SID_USERS): the group every normal
+  // Windows account belongs to and the one that carries SeInteractiveLogonRight.
+  GROUP_USERS = 'Users';
   // NOTE: The net.exe fallback deliberately has NO hard-coded throwaway password.
   // A random per-run password is generated instead, so an interrupted or failed
   // run can never leave behind an account that has a publicly known password.
   // Well-known local group SIDs used for language-independent group resolution
   SID_ADMINISTRATORS = 'S-1-5-32-544';
   SID_RDP_USERS = 'S-1-5-32-555';
+  // BUILTIN\Users. Membership matters for RDP: a NEW remote session is an
+  // interactive logon, so it also needs SeInteractiveLogonRight ("Allow log on
+  // locally"), which is held by Administrators and Users - NOT by Remote Desktop
+  // Users and NOT by the installer's own authorisation group. An account created
+  // through the WinNT/ADSI provider belongs to no group at all, so without this
+  // membership a non-administrator is refused with "The connection was denied
+  // because the user account is not authorized for remote login" even though
+  // SeRemoteInteractiveLogonRight is granted (field log 20270101-192552).
+  SID_USERS = 'S-1-5-32-545';
+  // [Users.RdpAuthorisationGroup] extra fields: the ACE added to the RDP-Tcp
+  // listener descriptor on the Home path, and whether the installer also created
+  // that descriptor's Security value (so deleting it restores the default).
+  CHG_RDPAUTH_LISTENER_ACE = 'ListenerAceAdded';
+  CHG_RDPAUTH_LISTENER_VALUE = 'ListenerSecurityValueCreated';
   
   // -------------------------------------------------------------------------
   // TIMING CONSTANTS
@@ -2183,7 +2266,29 @@ begin
     NetApiBufferFree(BufPtr);
 end;
 
-// Parse a "username|password" string into its components
+// Parse a "username|password" string into its components.
+//
+// THE '+' PREFIX: a user entry may ask for Administrators membership by
+// prefixing the USERNAME part with '+', e.g. "+alice|secret". It is carried there
+// and not as a third pipe field because a password may legally contain '|'
+// (IsValidPassword only rejects control characters and quotes), which would make
+// a trailing field ambiguous - while a username may not contain '+' at all
+// (IsValidUsername allows letters, digits and spaces only). The prefix is
+// stripped here, so every consumer of ParseUserEntry sees the plain account name.
+function MakeUserEntry(const UserName, Password: string; const WantAdmin: Boolean): string;
+begin
+  if WantAdmin then
+    Result := '+' + UserName + '|' + Password
+  else
+    Result := UserName + '|' + Password;
+end;
+
+// True when this entry asks for the account to be made an administrator.
+function UserEntryWantsAdmin(const Entry: string): Boolean;
+begin
+  Result := (Copy(Entry, 1, 1) = '+');
+end;
+
 procedure ParseUserEntry(const Entry: string; var UserName, Password: string);
 var
   PipePos: Integer;
@@ -2197,8 +2302,11 @@ begin
   // (RDPWrapKit_install_20261115-161928.log, user "Roblox 9 "). The password is
   // deliberately NOT trimmed: passwords may legitimately contain edge spaces.
   UserName := Trim(UserName);
+  if Copy(UserName, 1, 1) = '+' then
+    UserName := Copy(UserName, 2, Length(UserName));
   Password := Copy(Entry, PipePos + 1, Length(Entry));
-  LogDebug('ParseUserEntry: user=' + UserName + ' hasPassword=' + BoolToStr(Password <> ''));
+  LogDebug('ParseUserEntry: user=' + UserName + ' hasPassword=' + BoolToStr(Password <> '') +
+    ' wantsAdmin=' + BoolToStr(UserEntryWantsAdmin(Entry)));
   LogExit('ParseUserEntry');
 end;
 
@@ -4531,6 +4639,38 @@ begin
     'EditionID', ''));
 end;
 
+// /SimulateHomeEdition=Yes (also =1 / =true).
+//
+// TESTING SWITCH, and the only reason it exists: a Windows Home machine is the
+// one place the RDP authorisation path differs (no built-in "Remote Desktop
+// Users" group, so the installer creates RDPWrapKit RDP Users and grants the
+// logon right to its SID). Pro cannot be turned into Home, so this switch makes
+// the installer behave as if it were: IsHomeEdition answers True and the
+// built-in group is treated as absent.
+//
+// What it does NOT do: fake anything on the machine. The real built-in group,
+// the real edition and the real policy are left exactly as they are - the
+// installer simply stops using the built-in group for the accounts it authorises.
+// Every log line affected says "SIMULATION" so a field log can never be mistaken
+// for a real Home run.
+function IsSimulatingHomeEdition: Boolean;
+var
+  Raw: string;
+begin
+  if not SimulateHomeEditionResolved then
+  begin
+    Raw := Trim(ExpandConstant('{param:SimulateHomeEdition|}'));
+    SimulateHomeEdition := (CompareText(Raw, 'yes') = 0) or (CompareText(Raw, '1') = 0) or
+      (CompareText(Raw, 'true') = 0);
+    SimulateHomeEditionResolved := True;
+    if SimulateHomeEdition then
+      WriteInstallerLog('SIMULATION: /SimulateHomeEdition=Yes - taking the Windows Home paths on this machine ' +
+        '(the built-in Remote Desktop Users group is treated as absent, so "' + GROUP_RDP_AUTH +
+        '" is used instead)');
+  end;
+  Result := SimulateHomeEdition;
+end;
+
 // Cached Home/not-Home verdict for this run. Resolved on first use; the first
 // resolution is the only one that writes the EDITION line, so the log answers the
 // question once no matter how many callers ask.
@@ -4544,16 +4684,33 @@ begin
     EditionId := Lowercase(WindowsEditionID);
     ProductName := Lowercase(Trim(SafeRegString(HKLM,
       'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'ProductName', '')));
-    WindowsEditionIsHome := False;
+    WindowsEditionIsRealHome := False;
     if EditionId <> '' then
-      WindowsEditionIsHome := (Copy(EditionId, 1, 4) = 'core')
+      WindowsEditionIsRealHome := (Copy(EditionId, 1, 4) = 'core')
     else
-      WindowsEditionIsHome := (Pos(' home', ProductName) > 0);
+      WindowsEditionIsRealHome := (Pos(' home', ProductName) > 0);
+    // The simulation switch changes what this installer DECIDES; it never changes
+    // the real edition answer, which is kept separately for anything that writes
+    // to the machine (see IsRealHomeEdition and the Home extras).
+    WindowsEditionIsHome := WindowsEditionIsRealHome or IsSimulatingHomeEdition;
     WindowsEditionResolved := True;
     WriteInstallerLog('EDITION: EditionID="' + WindowsEditionID + '" ProductName="' +
-      ProductName + '" -> IsHomeEdition=' + BoolToStr(WindowsEditionIsHome));
+      ProductName + '" -> IsHomeEdition=' + BoolToStr(WindowsEditionIsHome) +
+      ' (real=' + BoolToStr(WindowsEditionIsRealHome) +
+      ' simulated=' + BoolToStr(SimulateHomeEdition) + ')');
   end;
   Result := WindowsEditionIsHome;
+end;
+
+// The REAL edition answer, ignoring /SimulateHomeEdition. Used by everything
+// that puts files or policy values on the machine (the Home extras), so the
+// testing switch can never make a Pro machine receive Home-only system DLLs.
+function IsRealHomeEdition: Boolean;
+var
+  Dummy: Boolean;
+begin
+  Dummy := IsHomeEdition;   // resolves and caches both verdicts
+  Result := WindowsEditionIsRealHome;
 end;
 
 // -----------------------------------------------------------------------------
@@ -7352,6 +7509,25 @@ begin
       '" (sid=' + RDPGroupNameOnlySid + ') by name');
   if (not NetExeAvailable) and (not LocalAccountsModuleAvailable) then
     WriteInstallerLog('CapabilityProbe: WARNING - neither net.exe nor the LocalAccounts cmdlets are available; user creation may be impossible on this host');
+
+  // RDP authorisation snapshot: which carrier group this machine will use and
+  // every SID that currently holds SeRemoteInteractiveLogonRight. Read-only. It
+  // makes the install log answer "why can (or can't) this account connect"
+  // without needing a second run on the affected machine.
+  //
+  // /SimulateHomeEdition=Yes forces the Home answer here too: the capability
+  // probe is what CreateRDPUsers consults for "does this edition have the group".
+  if IsSimulatingHomeEdition then
+  begin
+    if RDPGroupPresent or RDPGroupNameOnly then
+      WriteInstallerLog('SIMULATION: the built-in "' + GroupRDPUsersName +
+        '" group exists on this machine but is being treated as absent for this run');
+    RDPGroupPresenceKnown := True;
+    RDPGroupPresent := False;
+    RDPGroupNameOnly := False;
+    RDPGroupNameOnlySid := '';
+  end;
+  LogRdpAuthorisationSnapshot;
 
   Result := True;
   LogExit('LogCapabilityProbe');
@@ -10722,9 +10898,14 @@ begin
   // The Home extras only make sense together with TermWrap: UmWrap.dll is loaded by
   // UmRdpService as its ServiceDll and EndpWrap.dll replaces the audio enumerator
   // DLL. Asked from [Files] as a Check, so it must not touch the UI.
-  Result := DoInstallTermWrap and IsHomeEdition;
+  // IsRealHomeEdition, NOT IsHomeEdition: /SimulateHomeEdition=Yes is for testing
+  // the RDP authorisation path on a Pro machine and must not also overwrite two
+  // Pro system DLLs (UmRdpService's ServiceDll, the audio enumerator DLL) with the
+  // Home-only wrappers.
+  Result := DoInstallTermWrap and IsRealHomeEdition;
   LogDebug('ShouldInstallHomeExtras: DoInstallTermWrap=' + BoolToStr(DoInstallTermWrap) +
-    ' IsHomeEdition=' + BoolToStr(IsHomeEdition) + ' returning ' + BoolToStr(Result));
+    ' IsRealHomeEdition=' + BoolToStr(IsRealHomeEdition) +
+    ' simulated=' + BoolToStr(SimulateHomeEdition) + ' returning ' + BoolToStr(Result));
   LogExit('ShouldInstallHomeExtras');
 end;
 
@@ -11361,6 +11542,614 @@ begin
   LogExit('EncryptPasswordToFile');
 end;
 
+// -----------------------------------------------------------------------------
+// HELPER OUTPUT HELPERS
+// -----------------------------------------------------------------------------
+// Runs RdpWrapKitHelper.exe with the given arguments and returns everything it
+// printed. The helper is extracted to {tmp} by [Files]; when it is missing the
+// call is skipped with a warning instead of failing silently, so the log always
+// says why nothing changed.
+function RunHelperCapture(const Params, Tag: string; var ExitCodeOut: Integer): string;
+var
+  ExePath: string;
+begin
+  Result := '';
+  ExitCodeOut := -1;
+  ExePath := ExpandConstant('{tmp}\' + HELPER_EXE);
+  if not FileExists(ExePath) then
+  begin
+    LogWarn('RunHelperCapture: ' + HELPER_EXE + ' is missing at ' + ExePath +
+      '; the helper call (' + Tag + ') was skipped and nothing was changed');
+    exit;
+  end;
+  Result := RunCmdCaptureText('"' + ExePath + '" ' + Params, Tag, PS_TIMEOUT_SCRIPT, ExitCodeOut);
+end;
+
+// One key=value field out of a pipe-delimited helper line, e.g. the 'SID' field
+// of 'RESOLVE_SID|NAME=x|SID=S-1-5-21-...|TYPE=group|EXISTS=1|ACCOUNT=CORP\G'.
+function PipeFieldValue(const Line, Key: string): string;
+var
+  Needle: string;
+  P, Q: Integer;
+begin
+  Result := '';
+  Needle := '|' + Key + '=';
+  P := Pos(Needle, Line);
+  if P <= 0 then
+    exit;
+  P := P + Length(Needle);
+  Q := PosFrom('|', Line, P);
+  if Q <= 0 then
+    Result := Trim(Copy(Line, P, MaxInt))
+  else
+    Result := Trim(Copy(Line, P, Q - P));
+end;
+
+// The first line of the helper output that contains Prefix ('' when none does).
+function FindOutputLine(const Text, Prefix: string): string;
+var
+  SL: TStringList;
+  i: Integer;
+begin
+  Result := '';
+  if (Text = '') or (Prefix = '') then
+    exit;
+  SL := TStringList.Create;
+  try
+    SL.Text := Text;
+    for i := 0 to SL.Count - 1 do
+      if Pos(Prefix, SL[i]) > 0 then
+      begin
+        Result := SL[i];
+        break;
+      end;
+  finally
+    SL.Free;
+  end;
+end;
+
+// -----------------------------------------------------------------------------
+// RDP AUTHORISATION GROUP: WHO MAY CONNECT WITHOUT BEING AN ADMINISTRATOR
+// -----------------------------------------------------------------------------
+// A Remote Desktop logon is authorised by the LSA user right
+// SeRemoteInteractiveLogonRight. Windows grants that right to Administrators and
+// to the built-in "Remote Desktop Users" group - and Windows Home ships without
+// that group, so on Home the only carrier was Administrators. That is why this
+// installer used to put every account it created into Administrators: it was the
+// only way to make RDP work, and it handed a remote user full control of the PC.
+//
+// Cloning the group NAME does not fix that on its own: a group created by name
+// receives a machine-local SID (S-1-5-21-...), while the default policy entry
+// names the built-in alias S-1-5-32-555, which then resolves to nobody (field log
+// 20261216-175950). The right has to be granted to the SID the group really owns.
+//
+// NOTE: S-1-5-32-555 CANNOT be created by any supported API, so "recreating the
+// built-in group" is not an option on Home.
+
+// Resolve a local account or group NAME (or a SID string) through the helper.
+// ExistsOut is the SID -> name translation, which is the only reliable existence
+// test for a well-known SID: on Home S-1-5-32-555 does not translate at all.
+function HelperResolveSid(const Name: string; var SidOut, TypeOut, AccountOut: string;
+  var ExistsOut: Boolean): Boolean;
+var
+  OutText, Line: string;
+  Rc: Integer;
+begin
+  Result := False;
+  SidOut := '';
+  TypeOut := '';
+  AccountOut := '';
+  ExistsOut := False;
+  if Name = '' then
+    exit;
+  LogEntry('HelperResolveSid');
+  OutText := RunHelperCapture('--resolve-sid "' + Name + '"',
+    'rsid_' + SanitizeFileName(Name), Rc);
+  Line := FindOutputLine(OutText, 'RESOLVE_SID|');
+  if Line <> '' then
+  begin
+    SidOut := PipeFieldValue(Line, 'SID');
+    TypeOut := PipeFieldValue(Line, 'TYPE');
+    AccountOut := StripDomainPrefix(PipeFieldValue(Line, 'ACCOUNT'));
+    ExistsOut := (PipeFieldValue(Line, 'EXISTS') = '1');
+  end;
+  Result := (SidOut <> '');
+  LogDebug('HelperResolveSid: name=' + Name + ' sid=' + SidOut + ' type=' + TypeOut +
+    ' exists=' + BoolToStr(ExistsOut) + ' account=' + AccountOut + ' rc=' + IntToStr(Rc));
+  LogExit('HelperResolveSid');
+end;
+
+// Grant SeRemoteInteractiveLogonRight (and clear the Deny twin) for a SID or an
+// account/group name. Verified by the helper's own re-enumeration, and the
+// captured output is the authority (see the field lesson in GrantRdpLogonRight).
+function GrantRdpRightToSid(const Target, TargetDesc: string; const IsGroup: Boolean): Boolean;
+var
+  OutText, Params: string;
+  Rc: Integer;
+begin
+  LogEntry('GrantRdpRightToSid');
+  Result := False;
+  if Target = '' then
+  begin
+    LogWarn('GrantRdpRightToSid: no target given for ' + TargetDesc);
+    LogExit('GrantRdpRightToSid');
+    exit;
+  end;
+
+  Params := '--grant-rdp-right "' + Target + '"';
+  if IsGroup then
+    Params := Params + ' --kind group'
+  else
+    Params := Params + ' --kind user';
+  OutText := RunHelperCapture(Params, 'grr_' + SanitizeFileName(Target), Rc);
+
+  Result := (Pos('RDP_RIGHT|GRANTED', OutText) > 0);
+  if Result then
+  begin
+    LogInfo('GrantRdpRightToSid: SeRemoteInteractiveLogonRight GRANTED for ' + TargetDesc +
+      ' (target=' + Target + ', helper exit=' + IntToStr(Rc) + ')');
+    LogAudit('account-change', 'grant-logon-right', TargetDesc, 'granted', 'required-rdp-authorisation');
+    if Pos('|UNVERIFIED|', OutText) > 0 then
+      LogWarn('GrantRdpRightToSid: the grant was applied but the helper could not read it back for ' + Target);
+  end
+  else
+  begin
+    LogError('GrantRdpRightToSid: helper exit=' + IntToStr(Rc) + ' with no GRANTED marker for ' +
+      TargetDesc + ' (target=' + Target + ')');
+    LogAudit('account-change', 'grant-logon-right', TargetDesc, 'failed', 'required-rdp-authorisation');
+  end;
+  LogExit('GrantRdpRightToSid');
+end;
+
+// True when the LSA holder list for SeRemoteInteractiveLogonRight names this SID.
+// This is the proof step: an install is never reported as authorised on the
+// strength of a call that merely returned success.
+function RdpRightHeldBySid(const SidText: string; var HoldersText: string): Boolean;
+var
+  Rc: Integer;
+begin
+  Result := False;
+  HoldersText := RunHelperCapture('--rdp-right-holders', 'rdp_right_holders', Rc);
+  if (SidText = '') or (HoldersText = '') then
+  begin
+    LogWarn('RdpRightHeldBySid: the holder list is empty (helper exit=' + IntToStr(Rc) + ')');
+    exit;
+  end;
+  Result := (Pos('SID=' + SidText, HoldersText) > 0);
+  LogDebug('RdpRightHeldBySid: sid=' + SidText + ' held=' + BoolToStr(Result) +
+    ' rc=' + IntToStr(Rc));
+end;
+
+// Records the group this installer created in system-changes.ini, so only that
+// group is deleted again on uninstall and the right can be taken off its SID.
+procedure RecordRdpAuthGroupChange;
+var
+  CL, Fields: TStringList;
+begin
+  LogEntry('RecordRdpAuthGroupChange');
+  if (RdpAuthGroupName = '') or (RdpAuthGroupSid = '') or (not RdpAuthGroupCreatedByUs) then
+  begin
+    LogExit('RecordRdpAuthGroupChange');
+    exit;
+  end;
+  CL := TStringList.Create;
+  Fields := TStringList.Create;
+  try
+    AddChangeComment(CL, 'What: the "' + RdpAuthGroupName + '" local group and the');
+    AddChangeComment(CL, '      SeRemoteInteractiveLogonRight held by it (sid=' + RdpAuthGroupSid + ').');
+    AddChangeComment(CL, 'Why:  Windows Home ships without the built-in Remote Desktop Users group,');
+    AddChangeComment(CL, '      so this group carries the user right that authorises a Remote Desktop');
+    AddChangeComment(CL, '      logon - which is what lets an account connect WITHOUT being an');
+    AddChangeComment(CL, '      administrator.');
+    AddChangeComment(CL, 'Undo: the right is removed from that SID and the group is deleted. The');
+    AddChangeComment(CL, '      group is only deleted when this installer created it.');
+    Fields.Add(CHG_RDPAUTH_GROUP + '=' + RdpAuthGroupName);
+    Fields.Add(CHG_RDPAUTH_SID + '=' + RdpAuthGroupSid);
+    Fields.Add(CHG_RDPAUTH_CREATED + '=' + ChangeYesNo(RdpAuthGroupCreatedByUs));
+    Fields.Add(CHG_RDPAUTH_LISTENER_ACE + '=' + ChangeYesNo(RdpListenerAceAdded));
+    Fields.Add(CHG_RDPAUTH_LISTENER_VALUE + '=' + ChangeYesNo(RdpListenerValueCreated));
+    ChangesFileWriteSection(CHG_SECTION_RDP_AUTH_GROUP, CL, Fields);
+    LogInfo('RDP authorisation: recorded the installer-created group "' + RdpAuthGroupName +
+      '" (sid=' + RdpAuthGroupSid + ') in the changes file');
+    LogAudit('changes-file', 'record-group', RdpAuthGroupName, 'recorded', 'restore-record');
+  finally
+    Fields.Free;
+    CL.Free;
+  end;
+  LogExit('RecordRdpAuthGroupChange');
+end;
+
+// Adds the authorisation group to the RDP-Tcp listener's OWN security descriptor
+// and restarts TermService so the listener loads it. The call site in
+// EnsureRdpAuthorisationGroup explains why that second gate exists; the short
+// version is that the listener refuses any principal its descriptor does not
+// name, whatever the LSA user rights say, and the descriptor names Administrators
+// and the built-in Remote Desktop Users group - which Windows Home does not have.
+function GrantRdpListenerAccess(const GroupSid, GroupName: string): Boolean;
+var
+  OutText: string;
+  Rc: Integer;
+begin
+  LogEntry('GrantRdpListenerAccess');
+  Result := False;
+  if GroupSid = '' then
+  begin
+    LogExit('GrantRdpListenerAccess');
+    exit;
+  end;
+
+  OutText := RunHelperCapture('--grant-rdp-listener "' + GroupSid + '"',
+    'grl_' + SanitizeFileName(GroupSid), Rc);
+
+  Result := (Pos('RDP_LISTENER|ACE_SET', OutText) > 0);
+  if Result then
+  begin
+    RdpListenerAceAdded := True;
+    if Pos('SOURCE=default', OutText) > 0 then
+      RdpListenerValueCreated := True;
+    LogInfo('RDP listener: "' + GroupName + '" (' + GroupSid +
+      ') may now connect - ACE added to the RDP-Tcp listener descriptor');
+    LogAudit('account-change', 'grant-listener-access', GroupName, 'granted', 'required-rdp-authorisation');
+    // The listener reads the descriptor when it starts.
+    LogInfo('RDP listener: restarting TermService so the new descriptor is loaded');
+    StopTermService;
+    StartTermService;
+  end
+  else
+  begin
+    LogError('RDP listener: could not add "' + GroupName + '" (' + GroupSid +
+      ') to the RDP-Tcp descriptor (helper exit=' + IntToStr(Rc) +
+      '); a connection from that group will be refused even though its logon right is granted');
+    LogAudit('account-change', 'grant-listener-access', GroupName, 'failed', 'required-rdp-authorisation');
+  end;
+  LogExit('GrantRdpListenerAccess');
+end;
+
+// Resolves the group that carries SeRemoteInteractiveLogonRight on this machine,
+// creates it when the edition has none, grants the right to the SID the group
+// actually owns, and proves the grant. Returns True when a usable carrier exists.
+function EnsureRdpAuthorisationGroup: Boolean;
+var
+  SidOut, TypeOut, AccountOut, GroupName, GroupSid, HoldersText: string;
+  ExistsOut, BuiltIn, GrantOk, Held: Boolean;
+  Rc: Integer;
+begin
+  LogEntry('EnsureRdpAuthorisationGroup');
+  Result := False;
+  if RdpAuthGroupResolved then
+  begin
+    Result := (RdpAuthGroupSid <> '');
+    LogExit('EnsureRdpAuthorisationGroup');
+    exit;
+  end;
+  if not CapabilityProbeDone then
+    LogCapabilityProbe;
+
+  GroupName := '';
+  GroupSid := '';
+  BuiltIn := False;
+
+  // (1) The built-in group first: every Pro/Enterprise/Server machine has it and
+  //     nothing about those installs may change. ExistsOut is the SID -> name
+  //     translation, which is locale-proof - it fails exactly where the alias
+  //     was never created (Home).
+  //
+  //     /SimulateHomeEdition=Yes skips this step on purpose: that is the whole
+  //     point of the testing switch, so a Pro machine can be walked through the
+  //     Home path.
+  if IsSimulatingHomeEdition then
+    WriteInstallerLog('RDP authorisation: SIMULATION - skipping the built-in Remote Desktop Users group ' +
+      'and creating/using "' + GROUP_RDP_AUTH + '" instead')
+  else if HelperResolveSid(SID_RDP_USERS, SidOut, TypeOut, AccountOut, ExistsOut) and ExistsOut then
+  begin
+    BuiltIn := True;
+    GroupName := AccountOut;
+    if GroupName = '' then
+      GroupName := GroupRDPUsersName;
+    GroupSid := SidOut;
+    WriteInstallerLog('RDP authorisation: using the built-in "' + GroupName +
+      '" group (sid=' + GroupSid + ')');
+  end;
+
+  // (2) A group of that name created on an edition without the built-in one
+  //     (an earlier installer run, or an administrator adding it by hand). It
+  //     owns a machine-local SID, which is the SID the right must sit on.
+  if (not BuiltIn) and RDPGroupNameOnly and (RDPGroupNameOnlySid <> '') then
+  begin
+    GroupName := GroupRDPUsersName;
+    GroupSid := RDPGroupNameOnlySid;
+    WriteInstallerLog('RDP authorisation: reusing the existing "' + GroupName +
+      '" group (machine-local sid=' + GroupSid + ')');
+  end;
+
+  // (3) Create the product-owned group. This is the Windows Home path.
+  if (not BuiltIn) and (GroupSid = '') then
+  begin
+    GroupName := GROUP_RDP_AUTH;
+    // It may already be there from an earlier run: resolve first and only create
+    // when the lookup fails, so re-running the installer is a no-op.
+    if not HelperResolveSid(GroupName, SidOut, TypeOut, AccountOut, ExistsOut) then
+    begin
+      WriteInstallerLog('RDP authorisation: creating the "' + GroupName +
+        '" local group (this edition has no Remote Desktop Users group)');
+      Rc := RunNetHiddenCapture('localgroup ' + QuoteExeArg(GroupName) + ' /add /comment:' +
+        QuoteExeArg(GROUP_RDP_AUTH_COMMENT), 'creategrp_rdpauth');
+      LogAudit('account-change', 'create-group', GroupName, 'attempted',
+        'required-rdp-authorisation-carrier');
+      if Rc <> 0 then
+        LogWarn('RDP authorisation: net localgroup /add returned ' + IntToStr(Rc) +
+          ' for "' + GroupName + '"; checking whether the group exists anyway');
+      if HelperResolveSid(GroupName, SidOut, TypeOut, AccountOut, ExistsOut) then
+      begin
+        GroupSid := SidOut;
+        RdpAuthGroupCreatedByUs := True;
+        WriteInstallerLog('RDP authorisation: created "' + GroupName + '" (sid=' + GroupSid + ')');
+      end
+      else
+      begin
+        LogError('RDP authorisation: could not create the "' + GroupName +
+          '" group; only the per-account logon right can authorise RDP on this machine');
+        GroupSid := '';
+      end;
+    end
+    else
+    begin
+      GroupSid := SidOut;
+      // Only a group THIS installer created may be deleted on uninstall, and the
+      // changes file is what remembers that across runs.
+      if ChangesFileHasSection(CHG_SECTION_RDP_AUTH_GROUP) then
+        RdpAuthGroupCreatedByUs := True;
+      WriteInstallerLog('RDP authorisation: reusing the existing "' + GroupName +
+        '" group (sid=' + GroupSid + ')');
+    end;
+  end;
+
+  RdpAuthGroupName := GroupName;
+  RdpAuthGroupSid := GroupSid;
+  RdpAuthGroupIsBuiltIn := BuiltIn;
+
+  if GroupSid = '' then
+  begin
+    LogError('RDP authorisation: no carrier group is available on this machine');
+    LogExit('EnsureRdpAuthorisationGroup');
+    exit;
+  end;
+
+  // (4) Grant the right to the group SID. LsaAddAccountRights is idempotent, so
+  //     this also repairs a machine whose policy lost the default grant.
+  GrantOk := GrantRdpRightToSid(GroupSid, 'authorisation group "' + GroupName + '"', True);
+
+  // (5) Prove it: the holder list has to name that SID.
+  if GrantOk then
+  begin
+    Held := RdpRightHeldBySid(GroupSid, HoldersText);
+    if Held then
+      LogInfo('RDP authorisation: verified - SeRemoteInteractiveLogonRight is held by "' +
+        GroupName + '" (' + GroupSid + ')')
+    else
+      LogWarn('RDP authorisation: the grant for ' + GroupSid + ' was reported but the holder list ' +
+        'does not show it; the per-account grant still applies');
+  end;
+
+  // (6) THE SECOND GATE: the RDP-Tcp listener has its own security descriptor
+  //     and refuses principals it does not name, no matter what the LSA user
+  //     rights say (field log 20270101-192552 - the account and its group were in
+  //     SeRemoteInteractiveLogonRight, no Deny right existed, and the listener
+  //     still answered "The connection was denied because the user account is not
+  //     authorized for remote login"; adding the account to the built-in "Remote
+  //     Desktop Users" group made it connect immediately).
+  //
+  //     The built-in group is already named by that descriptor, so nothing has to
+  //     be done on Pro/Enterprise/Server. It is the Home path - where the group
+  //     does not exist - that needs the ACE. The listener reads its descriptor at
+  //     start-up, so TermService is restarted on the way out.
+  if (not BuiltIn) and (GroupSid <> '') then
+    GrantRdpListenerAccess(GroupSid, GroupName);
+
+  if (not GrantOk) and (not BuiltIn) then
+  begin
+    // A group that authorises nothing is worse than no group: remove what was
+    // just created instead of leaving the machine with a misleading account.
+    LogError('RDP authorisation: the right could not be granted to "' + GroupName +
+      '" (' + GroupSid + ')');
+    if RdpAuthGroupCreatedByUs then
+    begin
+      if RunNetHiddenCapture('localgroup ' + QuoteExeArg(GroupName) + ' /delete',
+        'delgrp_rdpauth') = 0 then
+      begin
+        LogWarn('RDP authorisation: the unusable group "' + GroupName + '" was deleted again');
+        RdpAuthGroupCreatedByUs := False;
+        RdpAuthGroupName := '';
+        RdpAuthGroupSid := '';
+      end
+      else
+        LogWarn('RDP authorisation: could not delete the unusable group "' + GroupName + '"');
+    end;
+    LogExit('EnsureRdpAuthorisationGroup');
+    exit;
+  end;
+
+  if RdpAuthGroupCreatedByUs then
+    RecordRdpAuthGroupChange;
+
+  RdpAuthGroupResolved := True;
+  Result := True;
+  LogExit('EnsureRdpAuthorisationGroup');
+end;
+
+// Read-only snapshot for the log: the carrier group this machine will authorise
+// through, plus every SID that currently holds SeRemoteInteractiveLogonRight.
+// An EMPTY holder list is a warning - it means no account at all can connect
+// until the installer grants the right (the state a fresh Windows Home install
+// is in, because the built-in group that normally holds it does not exist).
+procedure LogRdpAuthorisationSnapshot;
+var
+  SidOut, TypeOut, AccountOut, Holders: string;
+  ExistsOut, EmptyList: Boolean;
+  Rc, i: Integer;
+  SL: TStringList;
+begin
+  LogEntry('LogRdpAuthorisationSnapshot');
+  if IsSimulatingHomeEdition then
+    WriteInstallerLog('RDP authorisation: SIMULATION - the built-in Remote Desktop Users group (' + SID_RDP_USERS +
+      ') is being ignored on purpose, so the installer takes the Home path and uses "' + GROUP_RDP_AUTH + '"')
+  else if HelperResolveSid(SID_RDP_USERS, SidOut, TypeOut, AccountOut, ExistsOut) then
+  begin
+    if ExistsOut then
+      WriteInstallerLog('RDP authorisation: built-in "' + AccountOut + '" group present (sid=' + SidOut + ')')
+    else
+      WriteInstallerLog('RDP authorisation: the built-in Remote Desktop Users group (' + SID_RDP_USERS +
+        ') does not exist on this edition; the installer will use "' + GROUP_RDP_AUTH + '" instead');
+  end;
+  if HelperResolveSid(GROUP_RDP_AUTH, SidOut, TypeOut, AccountOut, ExistsOut) and ExistsOut then
+    WriteInstallerLog('RDP authorisation: installer group "' + GROUP_RDP_AUTH + '" is already present (sid=' +
+      SidOut + ', type=' + TypeOut + ', recordedInChangesFile=' +
+      BoolToStr(ChangesFileHasSection(CHG_SECTION_RDP_AUTH_GROUP)) + ')');
+
+  Holders := RunHelperCapture('--rdp-right-holders', 'rdp_right_holders_probe', Rc);
+  if Holders = '' then
+  begin
+    WriteInstallerLog('RDP authorisation: the logon-right holder list could not be read (helper exit=' +
+      IntToStr(Rc) + ')');
+    LogExit('LogRdpAuthorisationSnapshot');
+    exit;
+  end;
+
+  EmptyList := False;
+  SL := TStringList.Create;
+  try
+    SL.Text := Holders;
+    for i := 0 to SL.Count - 1 do
+      if (Pos('RDP_HOLDERS|', SL[i]) > 0) or (Pos('RDP_HOLDER|', SL[i]) > 0) then
+      begin
+        WriteInstallerLog('RDP authorisation: ' + SL[i]);
+        if Pos('RDP_HOLDERS|COUNT=0', SL[i]) > 0 then
+          EmptyList := True;
+      end;
+  finally
+    SL.Free;
+  end;
+  // SeInteractiveLogonRight holders too: a new remote session needs this right as
+  // well as the Remote Desktop one, and an account that is in no group at all
+  // carries neither Administrators nor Users, so it holds nothing. Logging the
+  // list makes that invisible failure visible in a field log.
+  Holders := RunHelperCapture('--rdp-right-holders --right SeInteractiveLogonRight',
+    'ilog_right_holders_probe', Rc);
+  if Holders <> '' then
+  begin
+    SL := TStringList.Create;
+    try
+      SL.Text := Holders;
+      for i := 0 to SL.Count - 1 do
+        if (Pos('RDP_HOLDERS|', SL[i]) > 0) or (Pos('RDP_HOLDER|', SL[i]) > 0) then
+          WriteInstallerLog('Interactive logon right: ' + SL[i]);
+    finally
+      SL.Free;
+    end;
+  end;
+  if EmptyList then
+    WriteInstallerLog('RDP authorisation: WARNING - no account or group holds SeRemoteInteractiveLogonRight ' +
+      'on this machine, so nothing can connect until the installer grants it');
+  LogExit('LogRdpAuthorisationSnapshot');
+end;
+
+// Puts the account into BUILTIN\Users, which is what every normal Windows account
+// tool does (net user /add does it implicitly) and what an account created through
+// the WinNT/ADSI provider is MISSING: that provider creates the account in no
+// group at all, and only the installer's own groups were being added afterwards.
+//
+// WHY IT MATTERS FOR RDP: a new Remote Desktop session is an interactive logon, so
+// in addition to SeRemoteInteractiveLogonRight it needs SeInteractiveLogonRight
+// ("Allow log on locally"). That right is held by Administrators and Users - NOT
+// by Remote Desktop Users and NOT by the installer's authorisation group. While
+// the account was made an administrator this was invisible; once it is a plain
+// standard user, the missing interactive-logon right makes Windows refuse the
+// session with "The connection was denied because the user account is not
+// authorized for remote login" even though the Remote Desktop right is granted
+// (field log 20270101-192552: SeRemoteInteractiveLogonRight listed the account by
+// name, no Deny right anywhere, and the logon was still refused).
+//
+// Membership is only added, never removed, and an account that is already a
+// member - or that is an administrator, and so holds the right anyway - is left
+// exactly as it is.
+procedure EnsureInteractiveLogonGroup(const UserName: string);
+var
+  GroupErr: string;
+begin
+  LogEntry('EnsureInteractiveLogonGroup');
+  if UserName = '' then
+  begin
+    LogExit('EnsureInteractiveLogonGroup');
+    exit;
+  end;
+
+  if GroupUsersName = '' then
+    GroupUsersName := GetLocalizedGroupName(SID_USERS, GROUP_USERS);
+  if GroupUsersName = '' then
+  begin
+    LogWarn('EnsureInteractiveLogonGroup: the Users group could not be resolved; ' + UserName +
+      ' may be refused a remote logon unless it is an administrator');
+    LogExit('EnsureInteractiveLogonGroup');
+    exit;
+  end;
+
+  if ValidateGroupMembership(GroupUsersName, UserName) then
+  begin
+    LogDebug('EnsureInteractiveLogonGroup: ' + UserName + ' is already a member of ' + GroupUsersName);
+    LogExit('EnsureInteractiveLogonGroup');
+    exit;
+  end;
+
+  GroupErr := '';
+  if AddUserToGroupViaADSI(SID_USERS, GroupUsersName, UserName, GroupErr) then
+    LogInfo('User ' + UserName + ' added to group ' + GroupUsersName +
+      ' (needed for the interactive logon right a remote session requires)')
+  else
+    LogWarn('EnsureInteractiveLogonGroup: could not add ' + UserName + ' to ' + GroupUsersName +
+      ': ' + GroupErr + ' (a remote logon may be refused unless the account is an administrator)');
+  LogExit('EnsureInteractiveLogonGroup');
+end;
+
+// Authorises an account that ALREADY exists (the "use existing users" flow).
+// The same two legs as the create-new-user flow: membership of the authorisation
+// group plus the logon right on the account itself. Group memberships the account
+// already has are never touched - in particular it is NOT made an administrator.
+procedure AuthoriseExistingAccount(const UserName: string);
+var
+  GroupErr: string;
+  RightOk, AuthOk: Boolean;
+begin
+  LogEntry('AuthoriseExistingAccount');
+  if UserName = '' then
+  begin
+    LogExit('AuthoriseExistingAccount');
+    exit;
+  end;
+
+  AuthOk := False;
+  if EnsureRdpAuthorisationGroup then
+  begin
+    GroupErr := '';
+    if AddUserToGroupViaADSI(RdpAuthGroupSid, RdpAuthGroupName, UserName, GroupErr) then
+    begin
+      AuthOk := True;
+      LogInfo('Existing account ' + UserName + ' added to group ' + RdpAuthGroupName)
+    end
+    else
+      LogWarn('AuthoriseExistingAccount: could not add ' + UserName + ' to ' + RdpAuthGroupName +
+        ': ' + GroupErr + ' (the logon right below is the fallback)');
+    // Existing accounts keep their groups, but one that is in no group at all
+    // would be refused a remote logon; adding Users only ever adds.
+    EnsureInteractiveLogonGroup(UserName);
+  end;
+
+  RightOk := GrantRdpLogonRight(UserName);
+  if (not RightOk) and (not AuthOk) then
+    LogError('AuthoriseExistingAccount: ' + UserName +
+      ' is authorised for Remote Desktop by neither the group nor a logon right');
+  LogExit('AuthoriseExistingAccount');
+end;
+
 // Grant SeRemoteInteractiveLogonRight (and clear the Deny twin) for an account
 // through the helper's --grant-rdp-right verb.
 //
@@ -11374,32 +12163,24 @@ end;
 // (20261120/20261121) show precisely that combination: Administrators
 // membership verified, credential verified, then the denial at connect time.
 // The LSA right is the missing third leg, and nothing in the installer set it.
-procedure GrantRdpLogonRight(const UserName: string);
+function GrantRdpLogonRight(const UserName: string): Boolean;
 var
-  ExePath: string;
   ResultCode: Integer;
   OutText: string;
 begin
   LogEntry('GrantRdpLogonRight');
+  Result := False;
   if UserName = '' then
   begin
     LogExit('GrantRdpLogonRight');
     exit;
   end;
 
-  ExePath := ExpandConstant('{tmp}\' + HELPER_EXE);
-  if not FileExists(ExePath) then
-  begin
-    LogWarn('GrantRdpLogonRight: ' + HELPER_EXE + ' missing at ' + ExePath + '; the remote logon right was not touched');
-    LogExit('GrantRdpLogonRight');
-    exit;
-  end;
-
-  // RunCmdCaptureText (not RunCmdCapture) so the helper's DIAG lines and the
-  // decisive RDP_RIGHT markers are available here for the outcome decision;
-  // the function already dumps every line into the log itself.
-  OutText := RunCmdCaptureText('"' + ExePath + '" --grant-rdp-right "' + UserName + '"',
-    'grdp_' + UserName, PS_TIMEOUT_SCRIPT, ResultCode);
+  // RunHelperCapture uses RunCmdCaptureText (not RunCmdCapture) so the helper's
+  // DIAG lines and the decisive RDP_RIGHT markers are available here for the
+  // outcome decision; the function already dumps every line into the log.
+  OutText := RunHelperCapture('--grant-rdp-right "' + UserName + '" --kind user',
+    'grdp_' + SanitizeFileName(UserName), ResultCode);
 
   // FIELD LESSON (log 20261123-010400): the helper can SUCCEED and still exit
   // non-zero - a diagnostic dump crashed with AccessViolationException AFTER
@@ -11408,22 +12189,20 @@ begin
   // regardless of the process exit code.
   if Pos('RDP_RIGHT|GRANTED', OutText) > 0 then
   begin
+    Result := True;
     LogInfo('GrantRdpLogonRight: SeRemoteInteractiveLogonRight GRANTED for ' + UserName +
       ' (helper exit=' + IntToStr(ResultCode) + '; Deny rights cleared when present)');
     LogAudit('account-change', 'grant-logon-right', UserName, 'granted', 'required-rdp-authorisation');
-  end
-  else if ResultCode = 0 then
-  begin
-    LogInfo('GrantRdpLogonRight: helper exit=0 for ' + UserName + ' but no GRANTED marker in output');
-    LogAudit('account-change', 'grant-logon-right', UserName, 'granted', 'required-rdp-authorisation');
+    if Pos('|UNVERIFIED|', OutText) > 0 then
+      LogWarn('GrantRdpLogonRight: the grant landed but the helper could not read it back for ' + UserName);
   end
   else
   begin
-    // Non-fatal: on a default machine the right is already inherited through
-    // Administrators/Everyone, so a failure here only matters on hardened
-    // systems - but it must be visible in the log when it does.
-    LogWarn('GrantRdpLogonRight: helper exit=' + IntToStr(ResultCode) + ' for ' + UserName +
-      ' with no GRANTED marker (non-fatal; the right is normally inherited through group membership)');
+    // This is NO LONGER a warning. The account is no longer made an
+    // administrator, so this right IS its authorisation: a missing grant means
+    // the account cannot connect, and the caller contains it (delete or disable).
+    LogError('GrantRdpLogonRight: helper exit=' + IntToStr(ResultCode) + ' for ' + UserName +
+      ' with no GRANTED marker; the account is NOT authorised for Remote Desktop');
     LogAudit('account-change', 'grant-logon-right', UserName, 'failed', 'required-rdp-authorisation');
   end;
   LogExit('GrantRdpLogonRight');
@@ -12042,6 +12821,9 @@ var
   AccountPreExisted: Boolean;
   CreatedInThisRun: Boolean;
   StageTick: Cardinal;
+  AuthOk: Boolean;      // account is a member of the RDP authorisation group
+  RightOk: Boolean;     // account itself holds SeRemoteInteractiveLogonRight
+  WantAdmin: Boolean;   // the user ticked "Make this account an Administrator"
 begin
   LogEntry('CreateRDPUsers');
   // Make sure the one-shot capability probe has run (it also runs during
@@ -12062,7 +12844,8 @@ begin
     ' | RDP group name-only=' + BoolToStr(RDPGroupNameOnly) + ' (sid=' + RDPGroupNameOnlySid + ')' +
     ' | LocalAccounts available=' + BoolToStr(LocalAccountsModuleAvailable));
   if RDPGroupPresenceKnown and (not RDPGroupPresent) then
-    WriteInstallerLog('INFO: Remote Desktop Users group is absent on this edition; new users are authorised for RDP through ' + GroupAdministratorsName + ' only');
+    WriteInstallerLog('INFO: Remote Desktop Users group is absent on this edition; new users are authorised for RDP through the "' +
+      GROUP_RDP_AUTH + '" group and their own logon right (NOT through ' + GroupAdministratorsName + ')');
   if RDPGroupNameOnly then
     WriteInstallerLog('INFO: Remote Desktop Users group is not the built-in group (sid=' + RDPGroupNameOnlySid +
       '); membership will be added to "' + GroupRDPUsersName + '" by name');
@@ -12290,31 +13073,68 @@ begin
 
     if CredentialMatchesEnteredPassword then
     begin
-      // --- Administrators: the guaranteed RDP authorisation path ----------------
-      // Windows Home editions have no Remote Desktop Users group at all, so this
-      // membership is what actually grants RDP access. Failing to establish it means
-      // the account is unusable for RDP and must be reported as a failure, not as a
-      // warning - that silent downgrade is what produced the original bug report.
+      // --- RDP authorisation: the authorisation group ---------------------------
+      // What authorises a Remote Desktop logon is SeRemoteInteractiveLogonRight,
+      // carried by the group EnsureRdpAuthorisationGroup resolved: the built-in
+      // Remote Desktop Users group where the edition has it, and the installer's
+      // own group on Windows Home. Administrators membership is NO LONGER part of
+      // the authorisation - it is applied further down only when the user ticked
+      // "Make this account an Administrator", which is off by default.
+      AuthOk := False;
       StageTick := GetTickCount;
-      WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: Administrators membership starting (group="' +
-        GroupAdministratorsName + '")');
-      GroupErr := '';
-      if AddUserToGroupViaADSI(SID_ADMINISTRATORS, GroupAdministratorsName, UserName, GroupErr) then
-      begin
-        LogInfo('User ' + UserName + ' added to group ' + GroupAdministratorsName +
-          ' [stage ' + IntToStr(GetTickCount - StageTick) + 'ms]')
-      end
+      if AccountRemoved then
+        WriteInstallerLog('INFO: authorisation group membership skipped for ' + UserName + ' (the account was removed)')
+      else if not EnsureRdpAuthorisationGroup then
+        WriteInstallerLog('WARNING: no RDP authorisation group is available on this machine; ' + UserName +
+          ' will be authorised by its own logon right only')
       else
       begin
-        WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: Administrators membership FAILED after ' +
-          IntToStr(GetTickCount - StageTick) + 'ms');
-        LogError('ERROR: Could not add ' + UserName + ' to ' + GroupAdministratorsName + ': ' + GroupErr);
-        if FailureReason = '' then
-          FailureReason := 'the account could not be added to ' + GroupAdministratorsName + ' (' + GroupErr + ')';
+        WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: authorisation group membership starting (group="' +
+          RdpAuthGroupName + '", sid=' + RdpAuthGroupSid + ')');
+        GroupErr := '';
+        if AddUserToGroupViaADSI(RdpAuthGroupSid, RdpAuthGroupName, UserName, GroupErr) then
+        begin
+          AuthOk := True;
+          LogInfo('User ' + UserName + ' added to group ' + RdpAuthGroupName +
+            ' [stage ' + IntToStr(GetTickCount - StageTick) + 'ms]')
+        end
+        else
+          LogWarn('WARNING: Could not add ' + UserName + ' to ' + RdpAuthGroupName + ': ' + GroupErr +
+            ' (the per-account logon right below is the fallback) [stage ' + IntToStr(GetTickCount - StageTick) + 'ms]');
+      end;
 
-        // Containment: the account now holds a password the user knows but is not
-        // authorised for RDP. Remove it; if removal fails, disable it so it can
-        // never be used to log on (same policy as the credential-failure path).
+      // --- Interactive logon right (BUILTIN\Users) ------------------------------
+      // A new remote session is an interactive logon, so it needs
+      // SeInteractiveLogonRight as well as the Remote Desktop right. An account
+      // created through ADSI is in no group at all, so this is what makes a
+      // standard user able to connect at all - see EnsureInteractiveLogonGroup.
+      if not AccountRemoved then
+        EnsureInteractiveLogonGroup(UserName);
+
+      // --- LSA remote-interactive logon right ---------------------------------
+      // Group membership is necessary but NOT sufficient: the LSA enforces
+      // SeRemoteInteractiveLogonRight independently, and an explicit
+      // SeDenyRemoteInteractiveLogonRight (policy-hardened machines) rejects
+      // the session with "The connection was denied because the user account
+      // is not authorized for remote login" even though every membership and
+      // credential check passed. Granting the right (and clearing the Deny
+      // twin) closes that gap for the account we just authorised.
+      StageTick := GetTickCount;
+      WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: granting SeRemoteInteractiveLogonRight');
+      RightOk := GrantRdpLogonRight(UserName);
+      WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: logon right stage finished [stage ' +
+        IntToStr(GetTickCount - StageTick) + 'ms] (granted=' + BoolToStr(RightOk) + ')');
+
+      // --- No authorisation at all: contain the account ------------------------
+      // With Administrators membership out of the picture a missing logon right
+      // means the account simply cannot connect, so it must not be left behind
+      // holding a password its creator knows.
+      if (not RightOk) and (not AuthOk) and (not AccountRemoved) then
+      begin
+        LogError('ERROR: ' + UserName + ' is authorised for Remote Desktop by neither the ' +
+          RdpAuthGroupName + ' group nor a logon right');
+        if FailureReason = '' then
+          FailureReason := 'the account could not be authorised for Remote Desktop access';
         if UserExistsLocal(UserName) then
         begin
           WriteInstallerLog('WARNING: Removing the unauthorised account ' + UserName + ' (known password, no RDP authorisation)');
@@ -12333,39 +13153,32 @@ begin
         end;
       end;
 
-      // --- Remote Desktop Users (only when this edition actually has the group) --
-      // Skipped when containment above already removed the unauthorised account.
+      // --- Administrators: only when the user asked for it ---------------------
+      // Off by default: a remote account needs the logon right to connect and
+      // nothing more, and an administrator can change anything on this PC.
+      WantAdmin := UserEntryWantsAdmin(UserInfo);
       if AccountRemoved then
-        WriteInstallerLog('INFO: Remote Desktop Users membership skipped for ' + UserName + ' (the unauthorised account was removed)')
-      else if RDPGroupPresenceKnown and (not RDPGroupPresent) then
-        WriteInstallerLog('INFO: Remote Desktop Users group does not exist on this system; skipping that membership for ' + UserName)
+        WriteInstallerLog('INFO: Administrators membership skipped for ' + UserName + ' (the account was removed)')
+      else if not WantAdmin then
+        WriteInstallerLog('INFO: ' + UserName + ' is a standard account; Administrators membership was not requested ' +
+          '(Remote Desktop access comes from "' + RdpAuthGroupName + '")')
       else
       begin
         StageTick := GetTickCount;
-        WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: Remote Desktop Users membership starting (group="' +
-          GroupRDPUsersName + '")');
+        WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: Administrators membership starting (group="' +
+          GroupAdministratorsName + '", requested on the user page)');
         GroupErr := '';
-        if AddUserToGroupViaADSI(SID_RDP_USERS, GroupRDPUsersName, UserName, GroupErr) then
-          LogInfo('User ' + UserName + ' added to group ' + GroupRDPUsersName +
+        if AddUserToGroupViaADSI(SID_ADMINISTRATORS, GroupAdministratorsName, UserName, GroupErr) then
+          LogInfo('User ' + UserName + ' added to group ' + GroupAdministratorsName + ' (requested)' +
             ' [stage ' + IntToStr(GetTickCount - StageTick) + 'ms]')
         else
-          LogWarn('WARNING: Could not add ' + UserName + ' to ' + GroupRDPUsersName + ': ' + GroupErr +
-            ' (Administrators membership already grants RDP access) [stage ' + IntToStr(GetTickCount - StageTick) + 'ms]');
+        begin
+          WriteInstallerLog('WARNING: Administrators membership FAILED for ' + UserName + ' after ' +
+            IntToStr(GetTickCount - StageTick) + 'ms: ' + GroupErr);
+          LogWarn('WARNING: Could not add ' + UserName + ' to ' + GroupAdministratorsName + ': ' + GroupErr +
+            ' (the account keeps Remote Desktop access through "' + RdpAuthGroupName + '")');
+        end;
       end;
-
-      // --- LSA remote-interactive logon right ---------------------------------
-      // Group membership is necessary but NOT sufficient: the LSA enforces
-      // SeRemoteInteractiveLogonRight independently, and an explicit
-      // SeDenyRemoteInteractiveLogonRight (policy-hardened machines) rejects
-      // the session with "The connection was denied because the user account
-      // is not authorized for remote login" even though every membership and
-      // credential check passed. Granting the right (and clearing the Deny
-      // twin) closes that gap for the account we just authorised.
-      StageTick := GetTickCount;
-      WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: granting SeRemoteInteractiveLogonRight');
-      GrantRdpLogonRight(UserName);
-      WriteInstallerLog('STEP CreateRDPUsers[' + UserName + ']: logon right stage finished [stage ' +
-        IntToStr(GetTickCount - StageTick) + 'ms]');
 
       // --- RDP shortcut: created only for an account that is verified usable ----
       if FailureReason = '' then
@@ -12475,9 +13288,10 @@ begin
       // The LSA remote-interactive logon right is enforced independently of
       // group membership; existing accounts on a hardened machine can hold an
       // explicit Deny that produces "The connection was denied because the
-      // user account is not authorized for remote login". Granting here keeps
-      // the existing-users flow at parity with the create-new-user flow.
-      GrantRdpLogonRight(UserName);
+      // user account is not authorized for remote login". AuthoriseExistingAccount
+      // also puts the account in the authorisation group, which keeps the
+      // existing-users flow at parity with the create-new-user flow.
+      AuthoriseExistingAccount(UserName);
 
       // Create RDP shortcut using helper function
       CreateRDPShortcut(UserName, Password, 'EXISTING_USER');
@@ -15256,6 +16070,18 @@ begin
   DoneRadio.Width := ScaleX(400);
   DoneRadio.Caption := 'I''m done creating users, continue setup';
   DoneRadio.Checked := True;  // Default selection
+
+  // "Make this account an Administrator" - left column, aligned with the options
+  // block, and UNCHECKED by default. A remote account needs only the Remote
+  // Desktop logon right to connect; making it an administrator hands whoever
+  // connects full control of this PC.
+  AdminCheckBox := TCheckBox.Create(UserPage);
+  AdminCheckBox.Parent := UserPage.Surface;
+  AdminCheckBox.Left := ScaleX(20);
+  AdminCheckBox.Top := OptionsLabel.Top;
+  AdminCheckBox.Width := ScaleX(230);
+  AdminCheckBox.Caption := 'Make this account an Administrator';
+  AdminCheckBox.Checked := False;
    
   // Initialize UsersList
   UsersList := TStringList.Create;
@@ -16239,7 +17065,11 @@ begin
           exit;
         end;
         
-        UsersList.Add(UserName + '|' + Password);
+        // The '+' prefix carries the "make this account an administrator"
+        // request; see MakeUserEntry / ParseUserEntry.
+        UsersList.Add(MakeUserEntry(UserName, Password, AdminCheckBox.Checked));
+        LogInfo('Added user ' + UserName + ' to list; administrator requested=' +
+          BoolToStr(AdminCheckBox.Checked));
       end;
 
       // After adding pending entry, ensure at least one user exists
@@ -16300,12 +17130,17 @@ begin
       exit;
     end;
     
-    // Store the user credentials
-    UsersList.Add(UserName + '|' + Password);
+    // Store the user credentials (with the administrator request, if ticked)
+    UsersList.Add(MakeUserEntry(UserName, Password, AdminCheckBox.Checked));
+    LogInfo('Added user ' + UserName + ' to list; administrator requested=' +
+      BoolToStr(AdminCheckBox.Checked));
     
     // Clear fields and stay on this page for another user
     UserPage.Values[0] := '';
     UserPage.Values[1] := '';
+    // The administrator request belongs to ONE account: the next account starts
+    // as a standard user again.
+    AdminCheckBox.Checked := False;
     
     LogInfo('Added user ' + UserName + ' to list; staying on page for more entries');
 
@@ -16347,6 +17182,8 @@ begin
       // Populate the fields with the previous user's data
       UserPage.Values[0] := UserName;
       UserPage.Values[1] := Password;
+      // Restore the administrator request that was stored with this entry.
+      AdminCheckBox.Checked := UserEntryWantsAdmin(LastUserInfo);
 
       // Remove this user from the list (so they can re-enter or modify)
       UsersList.Delete(UsersList.Count - 1);
@@ -16372,6 +17209,7 @@ begin
     ParseUserEntry(LastUserInfo, UserName, Password);
     UserPage.Values[0] := UserName;
     UserPage.Values[1] := Password;
+    AdminCheckBox.Checked := UserEntryWantsAdmin(LastUserInfo);
     UsersList.Delete(UsersList.Count - 1);
     DoneRadio.Checked := True;
     AddMoreRadio.Checked := False;
@@ -17307,11 +18145,90 @@ begin
   end;
 end;
 
+// Undo the installer-created authorisation group (see EnsureRdpAuthorisationGroup):
+// the logon right is taken off the group's SID and, only when THIS installer
+// created the group, the group itself is deleted. A group the installer did not
+// create - the built-in "Remote Desktop Users" group on Pro, or one somebody made
+// by hand - is never modified or deleted.
+procedure RemoveRdpAuthorisationGroup;
+var
+  GroupName, GroupSid, Created, OutText: string;
+  Rc: Integer;
+begin
+  LogEntry('RemoveRdpAuthorisationGroup');
+  if not ChangesFileHasSection(CHG_SECTION_RDP_AUTH_GROUP) then
+  begin
+    LogDebug('RemoveRdpAuthorisationGroup: no installer-created authorisation group recorded - nothing to undo');
+    LogExit('RemoveRdpAuthorisationGroup');
+    exit;
+  end;
+
+  GroupName := ChangesFileRead(CHG_SECTION_RDP_AUTH_GROUP, CHG_RDPAUTH_GROUP);
+  GroupSid := ChangesFileRead(CHG_SECTION_RDP_AUTH_GROUP, CHG_RDPAUTH_SID);
+  Created := ChangesFileRead(CHG_SECTION_RDP_AUTH_GROUP, CHG_RDPAUTH_CREATED);
+
+  if GroupSid <> '' then
+  begin
+    OutText := RunHelperCapture('--remove-rdp-right "' + GroupSid + '"', 'rm_rdp_right', Rc);
+    if Pos('RDP_RIGHT|REMOVED', OutText) > 0 then
+      LogInfo('Uninstall: SeRemoteInteractiveLogonRight removed from ' + GroupSid + ' ("' + GroupName + '")')
+    else
+      LogWarn('Uninstall: could not remove SeRemoteInteractiveLogonRight from ' + GroupSid +
+        ' (helper exit=' + IntToStr(Rc) + '); the group still carries the right');
+  end;
+
+  if CompareText(Created, CHG_YES) = 0 then
+  begin
+    if GroupName = '' then
+      LogWarn('Uninstall: the recorded authorisation group has no name - it cannot be deleted')
+    else if RunNetHiddenCapture('localgroup ' + QuoteExeArg(GroupName) + ' /delete',
+      'delgrp_rdpauth_uninstall') = 0 then
+      LogInfo('Uninstall: deleted the installer-created group "' + GroupName + '"')
+    else
+      LogWarn('Uninstall: could not delete the installer-created group "' + GroupName + '"');
+  end;
+
+  // Undo the listener ACE the Home path added (see GrantRdpListenerAccess). When
+  // the installer also created the Security value, deleting it puts Windows' own
+  // default descriptor back.
+  if CompareText(ChangesFileRead(CHG_SECTION_RDP_AUTH_GROUP, CHG_RDPAUTH_LISTENER_ACE), CHG_YES) = 0 then
+  begin
+    if GroupSid = '' then
+      LogWarn('Uninstall: the recorded listener ACE has no SID - it cannot be removed')
+    else
+    begin
+      if CompareText(ChangesFileRead(CHG_SECTION_RDP_AUTH_GROUP, CHG_RDPAUTH_LISTENER_VALUE), CHG_YES) = 0 then
+        OutText := RunHelperCapture('--grant-rdp-listener "' + GroupSid + '" --remove --delete-value',
+          'rm_rdp_listener', Rc)
+      else
+        OutText := RunHelperCapture('--grant-rdp-listener "' + GroupSid + '" --remove',
+          'rm_rdp_listener', Rc);
+      if (Pos('RDP_LISTENER|ACE_REMOVED', OutText) > 0) or (Pos('RDP_LISTENER|VALUE_DELETED', OutText) > 0) or
+         (Pos('RDP_LISTENER|NOTHING_TO_DO', OutText) > 0) then
+        LogInfo('Uninstall: the RDP listener ACE for ' + GroupSid + ' was removed')
+      else
+        LogWarn('Uninstall: could not remove the RDP listener ACE for ' + GroupSid +
+          ' (helper exit=' + IntToStr(Rc) + ')');
+      // Put back in place: a descriptor change is only read when the listener
+      // starts, so a restart is needed for the removal to take effect too.
+      StopTermService;
+      StartTermService;
+    end;
+  end;
+
+  ChangesFileRemoveSection(CHG_SECTION_RDP_AUTH_GROUP);
+  LogExit('RemoveRdpAuthorisationGroup');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   // Handle removal when using the standard uninstaller
   if CurUninstallStep = usUninstall then
   begin
+    // The authorisation group first: its logon right has to come off the group
+    // SID before the group is deleted, and both are recorded in the changes
+    // file, so a machine the installer never created a group on is a no-op.
+    RemoveRdpAuthorisationGroup;
     // Undo everything {app}\system-changes.ini records: the TermService ServiceDll
     // hook, the policy and client values, MaxInstanceCount, the LocalDevices
     // pre-trust entry, the Windows Home extras (two System32 DLLs, three policy
